@@ -223,6 +223,7 @@ class Popup:
         self.active_menu = None
         self.position_file = DATA_ROOT / "headset-position.json"
         self.address = None
+        self.control = None
         self.noise_state = None
         self.noise_busy = False
         self.noise_hint = ""
@@ -362,7 +363,7 @@ class Popup:
         return {name:item['value'] for name,item in self.battery_items.items()}
 
     def check_connected_status(self):
-        if not self.headset_connected or profiles.active != 0xc0 or self.address is None:
+        if not self.headset_connected or self.control is None or profiles.active != 0xc0 or self.address is None:
             return
         now = time.monotonic()
         if self.query_pending or self.noise_busy or now < self.next_battery_check:
@@ -381,19 +382,24 @@ class Popup:
         self.query_pending = True
         address, session = self.address, self.battery_session
 
+        control = self.control
+
         def read():
-            from classic_control import control_channel, read_battery, read_docked
+            from classic_control import read_battery, read_docked
             values = {}
             docked = None
+
+            def query(exchange):
+                nonlocal values, docked
+                if remaining <= 0:
+                    try:
+                        values = read_battery(exchange)
+                    except (OSError, ValueError) as exc:
+                        record('battery_query_error', message=str(exc))
+                if pose_remaining <= 0:
+                    docked = read_docked(exchange)
             try:
-                with control_channel(address) as exchange:
-                    if remaining <= 0:
-                        try:
-                            values = read_battery(exchange)
-                        except (OSError, ValueError) as exc:
-                            record('battery_query_error', message=str(exc))
-                    if pose_remaining <= 0:
-                        docked = read_docked(exchange)
+                control.call(query)
             except (OSError, ValueError) as exc:
                 record('status_query_error', message=str(exc))
             finally:
@@ -405,22 +411,50 @@ class Popup:
     def request_noise(self, requested=None):
         if self.noise_busy or not self.headset_connected or profiles.active != 0xc0:
             return
-        address=self.address
+        control = self.control
+        if control is None:
+            return
+        address, session = self.address, self.battery_session
         self.noise_busy=True
         self.noise_hint='正在读取模式' if requested is None else '正在切换'
         self.draw_native()
         def work():
-            from classic_control import classic_mode
+            from classic_control import read_mode
             try:
-                mode=classic_mode(address,requested)
+                mode=control.call(lambda channel: read_mode(channel, requested))
                 record('noise_confirmed',mode=mode,requested=requested)
                 hint='' if requested is None or requested==mode else '耳机未切换'
             except Exception as exc:
                 mode=None
                 hint='未收到确认 · 点击重试'
                 record('noise_error',message=str(exc))
-            self.messages.put(dict(kind='noise',address=address,mode=mode,hint=hint))
+            self.messages.put(dict(kind='noise',address=address,session=session,mode=mode,hint=hint))
         threading.Thread(target=work,daemon=True).start()
+
+    def close_control(self):
+        if self.control is not None:
+            self.control.close()
+            self.control = None
+        self.noise_busy = False
+
+    def start_control(self):
+        from classic_control import ControlSession
+        address, session = self.address, self.battery_session
+
+        def on_mode(mode):
+            self.messages.put(dict(kind='mode_report', address=address, session=session, mode=mode))
+
+        self.control = ControlSession(address, on_mode)
+
+    def apply_mode_report(self, action):
+        if (not self.headset_connected or action['session'] != self.battery_session
+                or action['address'] != self.address or self.noise_busy):
+            return
+        if self.noise_state != action['mode'] or self.noise_hint:
+            self.noise_state = action['mode']
+            self.noise_hint = ''
+            self.draw_native()
+            record('headset_mode', mode=self.noise_state)
 
     def toggle_startup(self):
         set_startup(self.autostart.get())
@@ -601,6 +635,7 @@ class Popup:
             elif action['kind']=='profile':
                 if self.address != action['address']:
                     self.cancel_slide()
+                    self.close_control()
                     self.address=action['address']
                     self.battery_session += 1
                     self.next_battery_check = 0
@@ -618,8 +653,10 @@ class Popup:
                     self.position_observed = None
                     self.load_battery()
                     self.draw_native()
+            elif action['kind']=='mode_report':
+                self.apply_mode_report(action)
             elif action['kind']=='noise':
-                if action['address']==self.address:
+                if action['address']==self.address and action['session']==self.battery_session:
                     self.noise_busy=False
                     self.cancel_slide()
                     if self.headset_connected:
@@ -627,12 +664,13 @@ class Popup:
                         self.noise_hint=action['hint']
                         self.draw_native()
             elif action['kind']=='connection':
+                self.close_control()
                 self.battery_session += 1
                 self.next_battery_check = 0
                 self.headset_connected=action['connected']
                 self.draw_native()
                 if action['connected'] and profiles.active==0xc0:
-                    self.request_noise()
+                    self.start_control()
                 if not action['connected']:
                     if self.position_from_query:
                         self.position_from_query = False
@@ -663,6 +701,7 @@ class Popup:
         self.player.cancel()
         self.cancel_slide()
         self.stopping.set()
+        self.close_control()
         STATUS.write_text(json.dumps({"running": False}), encoding="utf-8")
         record("stopped")
         if self.active_menu:

@@ -158,6 +158,7 @@ class TriggerTests(unittest.TestCase):
         panel.address = bytes.fromhex('020000000002')
         panel.headset_connected = True
         panel.noise_busy = panel.query_pending = False
+        panel.control = object()
         panel.position_observed = 490
         panel.next_battery_check = panel.battery_session = 0
         panel.battery_readings = {'left': [60, 990], 'right': [63, 990]}
@@ -174,6 +175,34 @@ class TriggerTests(unittest.TestCase):
             panel.next_battery_check = 0
             panel.check_connected_status()
             thread.return_value.start.assert_called_once()
+
+    def test_external_mode_reports_share_stream_with_battery_query(self):
+        import socket
+        from unittest.mock import Mock
+        from classic_control import Channel
+        panel = Popup.__new__(Popup)
+        panel.headset_connected = True
+        panel.address = b'test'
+        panel.battery_session = 1
+        panel.noise_state = 2
+        panel.noise_hint = ''
+        panel.noise_busy = False
+        panel.draw_native = Mock()
+        def notify(mode):
+            panel.apply_mode_report(dict(address=b'test', session=1, mode=mode))
+        client, peer = socket.socketpair()
+        with client, peer, patch('popup.record'):
+            channel = Channel(client, notify)
+            peer.sendall(bytes.fromhex('ff030002001b82300000 ff040004001b820700403fff'))
+            self.assertEqual(channel(27, 0x0207, version=4), bytes.fromhex('403fff'))
+            self.assertEqual(panel.noise_state, 0)
+            self.assertEqual(peer.recv(1024), bytes.fromhex('ff040000001b0207'))
+            peer.sendall(bytes.fromhex('ff030002001b82300001'))
+            channel.notify(channel.frame(1))
+            self.assertEqual(panel.noise_state, 1)
+            panel.battery_session += 1
+            notify(2)
+            self.assertEqual(panel.noise_state, 1)
 
     def test_query_recovers_both_earbuds_out_and_respects_newer_advertisement(self):
         from unittest.mock import Mock
