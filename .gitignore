@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+build/
+dist/
+release/
+*.spec
+*.log
+*.jsonl
+*.pid
+/*.json
+/stop-popup
+/show-panel
+/packaging/tools/

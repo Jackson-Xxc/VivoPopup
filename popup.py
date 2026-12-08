@@ -1,0 +1,628 @@
+"""Local vivo TWS 4 lid popup, calibrated against this headset's BLE captures.
+
+The V1 manufacturer payload excludes the 2-byte company ID. Observed:
+byte 8 = 0x17 with both earbuds docked/lid closed, 0x13 docked/lid open.
+Bits 0/1 are dock indications; bit 2 is the observed closed-lid indication.
+This is a device-specific interpretation, not a universal vivo protocol claim.
+"""
+import asyncio
+import ctypes
+import datetime
+import json
+import pathlib
+import queue
+import sys
+import threading
+import time
+import tkinter as tk
+
+import headset_profiles as profiles
+from bleak import BleakScanner
+from official_player import OfficialPlayer, motion_layout
+from runtime_support import (FROZEN, MUTEX_NAME, data_directory, control_directory,
+                             set_startup, startup_enabled, stop_running)
+
+ROOT = pathlib.Path(__file__).resolve().parent
+DATA_ROOT = data_directory(ROOT)
+MODEL = 0x79
+PAIRED = profiles.paired()
+CONTROL_ROOT = control_directory()
+STOP = CONTROL_ROOT / "stop-popup"
+EVENTS = DATA_ROOT / "popup-events.jsonl"
+STATUS = DATA_ROOT / "popup-status.json"
+SHOW_REQUEST = CONTROL_ROOT / 'show-panel'
+DISPLAY_MS = 20000
+REMOVAL_CONFIRM_SECONDS = 0.20
+WINDOW_HEIGHT = 306
+BATTERY_MAX_AGE = 120
+
+
+def parse_battery(data):
+    """Vivo official TwsParserV1: case/right/left at payload 9/10/11."""
+    if classify(data) is None:
+        return None
+    return {name: data[index] if data[index] <= 100 else None
+            for name, index in (("left", 11), ("right", 10), ("case", 9))}
+
+
+def classify(data):
+    if len(data) < 18 or data[:2] not in (b"\x08\x01", b"\x08\x02"):
+        return None
+    profile = PAIRED.get(bytes(data[2:8]))
+    model = int.from_bytes(data[16:18],'little') if data[1]==2 and data[13]==255 else data[13]
+    if profile is None or model not in ((0xc0,0xc1) if profile==0xc0 else (profile,)):
+        return None
+    flags = data[8]
+    if flags & 4:
+        return "closed"
+    if flags & 3 == 3:
+        return "open"
+    return "undocked"
+
+
+class LidTrigger:
+    def __init__(self):
+        self.state = None
+        self.docked = None
+        self.pending_removal = None
+        self.opened_at = None
+
+    def update(self, data, now=None):
+        now = time.monotonic() if now is None else now
+        state = classify(data)
+        if state is None:
+            return None
+        previous = self.state
+        old_docked = self.docked
+        docked = data[8] & 3
+        self.state = state
+        self.docked = docked
+        if docked != old_docked:
+            self.pending_removal = None
+            if old_docked is not None and old_docked & ~docked:
+                deadline = now + REMOVAL_CONFIRM_SECONDS
+                if self.opened_at is not None:
+                    deadline = max(deadline, self.opened_at+0.5)
+                self.pending_removal = (deadline, docked)
+        if state == "closed" and docked == 3:
+            self.pending_removal = None
+            return {"kind": "close", "docked": docked} if previous != state else None
+        if state != "closed" and previous == "closed":
+            self.opened_at = now
+            return {"kind": "open", "docked": docked}
+        if old_docked is not None and docked != old_docked and docked & ~old_docked:
+            return {"kind": "returned", "docked": docked}
+        return None
+
+    def tick(self, now=None):
+        now = time.monotonic() if now is None else now
+        if self.pending_removal and now >= self.pending_removal[0]:
+            docked = self.pending_removal[1]
+            self.pending_removal = None
+            return {"kind": "removed", "docked": docked}
+        return None
+
+
+def record(kind, **fields):
+    with EVENTS.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps({"time": datetime.datetime.now().astimezone().isoformat(),
+                                 "event": kind, **fields}, ensure_ascii=False) + "\n")
+
+
+async def scan(messages, stopping, selected):
+    trigger = LidTrigger()
+    previous_address = None
+    seen = 0
+    last_seen = None
+    last_payload = None
+    last_battery = None
+    last_battery_sent = 0
+    last_pose_report = None
+
+    def receive(device, adv):
+        nonlocal seen, last_seen, last_payload, last_battery, last_battery_sent, trigger, previous_address
+        nonlocal last_pose_report
+        data = adv.manufacturer_data.get(0x0837, b"")
+        state = classify(data)
+        if state is None:
+            return
+        address = bytes(data[2:8])
+        if selected['connected'] and selected['address'] != address:
+            return
+        if address != previous_address or selected['address'] != address:
+            previous_address = selected['address'] = address
+            trigger = LidTrigger()
+            last_battery = None
+            messages.put({'kind':'profile','address':address})
+        seen += 1
+        last_seen = datetime.datetime.now().astimezone().isoformat()
+        battery = parse_battery(data)
+        now = time.monotonic()
+        pose_report=(address,state,data[8] & 3)
+        if pose_report!=last_pose_report or battery != last_battery or now - last_battery_sent >= 1:
+            last_pose_report=pose_report
+            last_battery, last_battery_sent = battery, now
+            messages.put({"kind": "battery", "values": battery, "observed": now,
+                          "state": state, "docked": data[8] & 3})
+        if data.hex() != last_payload:
+            last_payload = data.hex()
+            record("state_changed", payload=last_payload, docked=data[8] & 3, state=state)
+        action = trigger.update(data)
+        if action:
+            record(action["kind"], payload=data.hex(), rssi=adv.rssi, docked=action["docked"])
+            messages.put(action)
+
+    while not stopping.is_set():
+        try:
+            async with BleakScanner(detection_callback=receive, scanning_mode="active"):
+                record("scanner_ready")
+                last_status = 0
+                while not stopping.is_set():
+                    if STOP.exists():
+                        messages.put({"kind": "quit"})
+                        stopping.set()
+                        break
+                    action = trigger.tick()
+                    if action:
+                        record(action["kind"], docked=action["docked"], payload=last_payload)
+                        messages.put(action)
+                    if time.monotonic() - last_status >= 1:
+                        STATUS.write_text(json.dumps({"running": True, "state": trigger.state,
+                            "docked": trigger.docked, "target_packets": seen, "last_seen": last_seen,
+                            "model": profiles.NAMES.get(PAIRED.get(selected["address"])), "display_seconds": DISPLAY_MS // 1000,
+                            "battery": last_battery}), encoding="utf-8")
+                        last_status = time.monotonic()
+                    await asyncio.sleep(0.025)
+        except Exception as exc:
+            record("scanner_error", message=str(exc))
+            STATUS.write_text(json.dumps({"running": False, "error": str(exc)}), encoding="utf-8")
+            # Wait for Bluetooth to return without presenting a fake lid event.
+            trigger = LidTrigger()
+            for _ in range(10):
+                if stopping.is_set():
+                    break
+                await asyncio.sleep(1)
+
+
+async def watch_connection(messages, stopping, selected):
+    from winrt.windows.devices.bluetooth import BluetoothDevice
+    previous = None
+    while not stopping.is_set():
+        connected = []
+        for address in sorted(PAIRED, key=PAIRED.get, reverse=True):
+            device = None
+            try:
+                device = await asyncio.wait_for(BluetoothDevice.from_bluetooth_address_async(
+                    int.from_bytes(address,'big')),3)
+                if device and int(device.connection_status)==1:
+                    connected.append(address)
+            except (OSError, TimeoutError):
+                pass
+            finally:
+                if device: device.close()
+        address = connected[0] if connected else selected['address']
+        current = (address,bool(connected))
+        selected.update(address=address,connected=bool(connected))
+        if current != previous:
+            if address is not None: messages.put({'kind':'profile','address':address})
+            messages.put({'kind':'connection','connected':bool(connected)})
+            record('headset_connection',connected=bool(connected),model=profiles.NAMES.get(PAIRED.get(address)))
+            previous=current
+        await asyncio.sleep(2)
+
+
+async def bluetooth_workers(messages,stopping):
+    selected={'address':None,'connected':False}
+    await asyncio.gather(scan(messages,stopping,selected),watch_connection(messages,stopping,selected))
+
+
+class Popup:
+    def __init__(self):
+        self.frost = None
+        self.active_menu = None
+        self.position_file = DATA_ROOT / "headset-position.json"
+        self.address = None
+        self.noise_state = None
+        self.noise_busy = False
+        self.noise_hint = ""
+        self.thumb = None
+        self.slide_origin = None
+        self.slide_timer = None
+        self.headset_state = None
+        self.headset_connected = False
+        self.last_docked = 3
+        self.messages = queue.Queue()
+        self.stopping = threading.Event()
+        self.root = tk.Tk()
+        self.root.withdraw()
+        self.root.title("vivo TWS 耳机弹窗")
+        icon = ROOT / 'assets' / 'app-icon' / 'vivopopup.ico'
+        if icon.exists():
+            self.root.iconbitmap(str(icon))
+        self.root.overrideredirect(True)
+        self.root.attributes("-topmost", True)
+        self.root.configure(bg="#ff00fe")
+        self.root.wm_attributes("-transparentcolor", "#ff00fe")
+        self.canvas = tk.Canvas(self.root, width=344, height=WINDOW_HEIGHT, bg="#ff00fe", highlightthickness=0)
+        self.canvas.pack()
+        self.timer = None
+        self.battery_observed = None
+        self.panel_height = WINDOW_HEIGHT
+        self.work_area = None
+        self.paint()
+        self.position_batteries(self.player.pose)
+        self.autostart = tk.BooleanVar(value=startup_enabled())
+        self.worker = threading.Thread(target=lambda: asyncio.run(bluetooth_workers(self.messages, self.stopping)), daemon=True)
+
+    def rounded(self, x1, y1, x2, y2, radius, color, outline=""):
+        return self.canvas.create_polygon(x1+radius,y1,x2-radius,y1,x2,y1,x2,y1+radius,
+            x2,y2-radius,x2,y2,x2-radius,y2,x1+radius,y2,x1,y2,x1,y2-radius,
+            x1,y1+radius,x1,y1, smooth=True, fill=color, outline=outline)
+
+    def paint(self):
+        c = self.canvas
+        self.panel = self.rounded(2, 2, 342, WINDOW_HEIGHT-2, 24, "#fcfcfc", "#dce2ec")
+        self.heading = c.create_text(25, 28, anchor="w", text=profiles.name(), fill="#152337", font=("Segoe UI", 17, "bold"))
+        c.create_text(317, 28, text="×", fill="#8691a2", font=("Segoe UI", 19))
+        self.subtitle = c.create_text(25, 59, anchor="w", text="充电盒已打开", fill="#65748a", font=("Microsoft YaHei UI", 10))
+        self.player = OfficialPlayer(self.root, c, lambda action: record(
+            "official_animation_finished", reason=action["kind"], docked=action["docked"]))
+        self.battery_items = {}
+        for name, label, x in (("left", "左耳", 60), ("right", "右耳", 145), ("case", "充电盒", 260)):
+            tag = f"battery_{name}"
+            if name == 'case':
+                # TWS 4 closed-case silhouette: domed upper corners, a broad
+                # lid seam and a rounded bowl-shaped base, rather than a box.
+                c.create_polygon(-31,-8, -23,-8, -20,-5, -19,0,
+                    -19,7, -21,11, -25,14, -31,14, -37,14,
+                    -41,11, -43,7, -43,0, -42,-5, -39,-8,
+                    smooth=True, splinesteps=24, fill='#dedede', outline='', tags=(tag,))
+                c.create_line(-42, 0, -20, 0, fill='#4b4b4b', width=1, tags=(tag,))
+                c.create_oval(-32, 5, -30, 7, fill='#4b4b4b', outline='', tags=(tag,))
+            else:
+                c.create_oval(-42, -7, -20, 15, fill='#dedede', outline='', tags=(tag,))
+                c.create_text(-31, 4, text='L' if name == 'left' else 'R',
+                              fill='#4b4b4b', font=('Segoe UI', 11, 'bold'), tags=(tag,))
+            number = c.create_text(-15, -3, anchor='w', text='—', fill='#152337',
+                                   font=('Segoe UI', 12, 'bold'), tags=(tag,))
+            track = c.create_line(-15, 12, 37, 12, fill='#dfe5ea', width=4,
+                                  capstyle=tk.ROUND, tags=(tag,))
+            bar = c.create_line(-15, 12, -15, 12, fill='#08c981', width=4,
+                                capstyle=tk.ROUND, tags=(tag,), state='hidden')
+            self.battery_items[name] = {"number": number, "bar": bar, "track": track,
+                                        "label": label, "tag": tag, "x": 0, "y": 0, "value": None}
+        self.player.on_pose = self.position_batteries
+        self.footer = c.create_text(172, WINDOW_HEIGHT-18, text="深海蓝 · 点击关闭", fill="#718096", font=("Microsoft YaHei UI", 9))
+
+    def update_battery(self, values, observed=None):
+        self.battery_observed = observed
+        for name, item in self.battery_items.items():
+            value = values.get(name)
+            item["value"] = value
+            amount = f"{value}%" if value is not None else "—"
+            self.canvas.itemconfigure(item["number"], text=amount)
+            self.canvas.itemconfigure(item["bar"],
+                                      fill="#d58d38" if value is not None and value <= 20 else "#08c981")
+        self.position_batteries(self.player.pose)
+
+    def current_battery(self):
+        return {name:item['value'] for name,item in self.battery_items.items()}
+
+    def request_noise(self, requested=None):
+        if self.noise_busy or not self.headset_connected or profiles.active != 0xc0:
+            return
+        address=self.address
+        self.noise_busy=True
+        self.noise_hint='正在读取模式' if requested is None else '正在切换'
+        self.draw_native()
+        def work():
+            from classic_control import classic_mode
+            try:
+                mode=classic_mode(address,requested)
+                record('noise_confirmed',mode=mode,requested=requested)
+                hint='' if requested is None or requested==mode else '耳机未切换'
+            except Exception as exc:
+                mode=None
+                hint='未收到确认 · 点击重试'
+                record('noise_error',message=str(exc))
+            self.messages.put(dict(kind='noise',address=address,mode=mode,hint=hint))
+        threading.Thread(target=work,daemon=True).start()
+
+    def toggle_startup(self):
+        set_startup(self.autostart.get())
+
+    def reveal(self):
+        if self.frost:
+            from panel_position import position
+            self.frost.show(*position(self.position_file,self.frost.width,self.frost.height))
+            self.draw_native()
+
+    def moved(self,x,y):
+        from panel_position import position,save
+        point=position(self.position_file,self.frost.width,self.frost.height,(x,y))
+        self.frost.move(*point)
+        save(self.position_file,point)
+
+    def panel_click(self,x,y):
+        if x>=289 and y<50:
+            px,py=self.frost.position
+            self.context_menu(px+self.frost.width-228,py+42)
+
+    def cancel_slide(self):
+        if self.slide_timer is not None:
+            self.root.after_cancel(self.slide_timer)
+            self.slide_timer=None
+        self.slide_origin=None
+        self.thumb=None
+
+    def slide(self, phase, x):
+        from frosted_window import MODES,slider_position
+        if self.noise_busy or not self.headset_connected or profiles.active!=0xc0:
+            return
+        pos=slider_position(x)
+        if phase=='start':
+            self.cancel_slide()
+            self.slide_origin=x
+            return
+        if phase=='cancel':
+            self.cancel_slide()
+            self.draw_native()
+            return
+        if self.slide_origin is None:
+            return
+        if phase=='move':
+            if abs(x-self.slide_origin)>=3 or self.thumb is not None:
+                self.thumb=pos
+                self.draw_native()
+            return
+        self.slide_origin=None
+        target=int(pos+.5)
+        start=self.thumb
+        if start is None:
+            start=next((i for i,(code,_) in enumerate(MODES) if code==self.noise_state),target)
+        started=time.monotonic()
+        def tick():
+            t=min(1.,(time.monotonic()-started)/.15)
+            self.thumb=target+(start-target)*(1-t)**3
+            self.draw_native()
+            if t<1:
+                self.slide_timer=self.root.after(16,tick)
+            else:
+                self.slide_timer=None
+                if self.noise_state!=MODES[target][0]:
+                    self.request_noise(MODES[target][0])
+                else:
+                    self.thumb=None
+        tick()
+
+    def context_menu(self,x,y):
+        from modern_menu import ModernMenu
+        if self.active_menu: self.active_menu.close()
+        def startup():
+            self.autostart.set(not self.autostart.get())
+            self.toggle_startup()
+        self.autostart.set(startup_enabled())
+        self.active_menu=ModernMenu(self.root,[
+            ('开机自启动',startup,'startup'),None,
+            ('退出耳机窗口',self.quit,'exit')],x,y,checked=self.autostart.get)
+
+    def draw_native(self):
+        if self.frost:
+            from frosted_window import render_content
+            state={'closed':'充电盒已合上','open':'充电盒已打开','undocked':'耳机已取出'}
+            subtitle=(self.noise_hint or state.get(self.headset_state,'已连接')) if self.headset_connected else (state[self.headset_state]+' · 未连接' if self.headset_state in ('open','undocked') else '未连接')
+            self.frost.draw_image(render_content(self.player.pose,self.current_battery(),subtitle,
+                True,not self.frost.theme[1],self.headset_connected,self.noise_state,self.address is not None,self.thumb))
+
+    def is_visible(self):
+        return self.frost.visible if self.frost else self.root.state() == 'normal'
+
+    def position_batteries(self, pose):
+        layout = motion_layout(pose)
+        height = layout['height']
+        if height != self.panel_height:
+            self.panel_height = height
+            self.canvas.configure(height=height)
+            # Move the existing panel's bottom vertices without covering text.
+            self.canvas.coords(self.panel, 26,2,318,2,342,2,342,26,
+                342,height-26,342,height-2,318,height-2,26,height-2,
+                2,height-2,2,height-26,2,26,2,2)
+            self.canvas.coords(self.footer, 172, height-18)
+        for name, item in self.battery_items.items():
+            x, y = layout['batteries'][name]
+            self.canvas.move(item['tag'], x-item['x'], y-item['y'])
+            item['x'], item['y'] = x, y
+            self.canvas.itemconfigure(item['tag'], state='normal')
+            self.canvas.coords(item["bar"], x-15, y+12,
+                               x-15+52*(item["value"] or 0)/100, y+12)
+            if not item['value']:
+                self.canvas.itemconfigure(item['bar'], state='hidden')
+        if self.frost and self.frost.visible:
+            self.draw_native()
+
+    def play_known_pose(self):
+        if self.headset_state is None:
+            return
+        kind='close' if self.headset_state=='closed' and self.last_docked==3 else 'open'
+        self.player.play({'kind':kind,'docked':self.last_docked})
+
+    def close_case(self):
+        self.player.play({'kind':'close','docked':3})
+
+    def show(self,action):
+        self.player.play(action)
+        record('headset_animation',reason=action['kind'],docked=action['docked'])
+
+    def poll(self):
+        if STOP.exists():
+            self.quit()
+            return
+        if SHOW_REQUEST.exists():
+            SHOW_REQUEST.unlink(missing_ok=True)
+            self.reveal()
+        if self.frost:
+            self.frost.drain_events()
+        while not self.messages.empty():
+            action = self.messages.get_nowait()
+            if action["kind"] in ("open", "removed"):
+                self.show(action)
+            elif action["kind"] == "returned" and self.is_visible():
+                self.show(action)
+            elif action["kind"] == "close":
+                self.close_case()
+            elif action["kind"] == "battery":
+                first_state = self.headset_state is None
+                self.headset_state = action['state']
+                self.last_docked = action['docked']
+                if first_state:
+                    self.play_known_pose()
+                self.update_battery(action["values"], action["observed"])
+            elif action['kind']=='profile':
+                if self.address != action['address']:
+                    self.cancel_slide()
+                    self.address=action['address']
+                    profiles.active=PAIRED[self.address]
+                    self.player.cancel()
+                    self.player.display('full',0)
+                    self.canvas.itemconfigure(self.heading,text=profiles.name())
+                    self.canvas.itemconfigure(self.footer,text=profiles.footer())
+                    self.headset_state=None
+                    self.noise_state=None
+                    self.noise_busy=False
+                    self.noise_hint=''
+                    self.last_docked=3
+                    self.update_battery({})
+                    self.draw_native()
+            elif action['kind']=='noise':
+                if action['address']==self.address:
+                    self.noise_busy=False
+                    self.cancel_slide()
+                    if self.headset_connected:
+                        self.noise_state=action['mode']
+                        self.noise_hint=action['hint']
+                        self.draw_native()
+            elif action['kind']=='connection':
+                self.headset_connected=action['connected']
+                self.draw_native()
+                if action['connected'] and profiles.active==0xc0:
+                    self.request_noise()
+                if not action['connected']:
+                    self.cancel_slide()
+                    self.noise_state=None
+                    self.noise_hint=''
+                    self.draw_native()
+            elif action["kind"] == "quit":
+                self.quit()
+                return
+        if self.battery_observed is not None and time.monotonic() - self.battery_observed > BATTERY_MAX_AGE:
+            if not self.headset_connected:
+                self.headset_state=None
+                self.player.cancel()
+                self.player.display('full',0)
+            self.update_battery({})
+        self.root.after(20, self.poll)
+
+    def quit(self):
+        self.player.cancel()
+        self.cancel_slide()
+        self.stopping.set()
+        STATUS.write_text(json.dumps({"running": False}), encoding="utf-8")
+        record("stopped")
+        if self.active_menu:
+            self.active_menu.close()
+        if self.frost:
+            self.frost.destroy()
+            self.frost=None
+        self.root.destroy()
+
+    def run(self):
+        from frosted_window import FrostedWindow
+        if 0xc0 in PAIRED.values():
+            profiles.active=0xc0
+        self.frost=FrostedWindow(self.quit,self.context_menu,title='vivo 耳机窗口',force_dark=True,alpha_panel=True)
+        self.player.native_only=True
+        self.frost.set_topmost(False)
+        from frosted_window import TRACK
+        self.frost.on_slide=self.slide
+        self.frost.slide_region=lambda x,y: profiles.active==0xc0 and TRACK[0]<=x<=TRACK[2] and TRACK[1]<=y<=TRACK[3]
+        self.frost.on_click=self.panel_click
+        self.frost.on_drag=self.moved
+        self.frost.drag_region=lambda x,y: y<252 and not (x>=289 and y<50)
+        self.reveal()
+        record('headset_panel_ready',position=self.frost.position)
+        self.worker.start()
+        self.root.after(20, self.poll)
+        self.root.mainloop()
+
+
+def main():
+    if '--stop' in sys.argv:
+        return stop_running(STOP)
+    if '--clear-notifications' in sys.argv:
+        from notification_card import clear_notifications
+        clear_notifications()
+        return 0
+    if '--startup-on' in sys.argv or '--startup-off' in sys.argv:
+        enabled = '--startup-on' in sys.argv
+        set_startup(enabled)
+        if '--quiet' not in sys.argv:
+            ctypes.windll.user32.MessageBoxW(None,
+                '已开启开机自启动。' if enabled else '已关闭开机自启动。',
+                'vivo TWS 4 开盖弹窗', 0x40)
+        return 0
+    if '--self-test' in sys.argv:
+        # Exercise bundled Tk/Pillow and all artwork without showing a window.
+        output = pathlib.Path(sys.argv[sys.argv.index('--self-test') + 1])
+        from official_player import ASSETS, asset
+        from bleak.backends.winrt.scanner import BleakScannerWinRT
+        app = Popup()
+        try:
+            for path in ASSETS.glob('*.png'):
+                asset(path.name)
+            for pose in ((0, 0, 0), (0.5, 0, 0), (1, 0, 0), (1, 1, 0), (1, 0, 1), (1, 1, 1)):
+                app.player.pose = pose
+                app.player.draw()
+                app.root.update_idletasks()
+            from frosted_window import render_content
+            from frosted_window import FrostedWindow
+            from winrt.windows.ui.notifications import NotificationData
+            from winrt.windows.data.xml.dom import XmlDocument
+            native=FrostedWindow(lambda:None,lambda *_:None,title='耳机窗口自检',force_dark=True,alpha_panel=True)
+            try:
+                for model in profiles.NAMES:
+                    profiles.active=model
+                    native.draw_image(render_content((1,1,1),{},'已连接',True,not native.acrylic))
+                app.root.update_idletasks()
+            finally:
+                native.destroy()
+            assert (ROOT/'assets'/'app-icon'/'vivopopup.png').is_file()
+            output.write_text(json.dumps({'ok': True, 'frozen': FROZEN,
+                'headset_panel_render': True, 'notification_dependencies': True,
+                'assets': len(list(ASSETS.glob('*.png'))), 'data_directory': str(DATA_ROOT),
+                'startup_enabled': startup_enabled(), 'bluetooth_backend': BleakScannerWinRT.__name__}),
+                encoding='utf-8')
+        finally:
+            app.player.cancel()
+            app.root.destroy()
+        return 0
+    kernel = ctypes.windll.kernel32
+    kernel.CreateMutexW.restype = ctypes.c_void_p
+    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+    mutex = kernel.CreateMutexW(None, False, MUTEX_NAME)
+    if not mutex:
+        raise ctypes.WinError()
+    if kernel.GetLastError() == 183:
+        SHOW_REQUEST.touch()
+        kernel.CloseHandle(mutex)
+        return 0
+    STOP.unlink(missing_ok=True)
+    SHOW_REQUEST.unlink(missing_ok=True)
+    try:
+        Popup().run()
+    finally:
+        kernel.CloseHandle(mutex)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

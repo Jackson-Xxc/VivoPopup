@@ -1,0 +1,36 @@
+# VivoPopup
+
+<img src="assets/app-icon/vivopopup.png" width="88" alt="耳机与模式滑杆图标">
+
+VivoPopup 是适用于 Windows 的 vivo 耳机桌面面板。把耳机与电脑配对后，可以在桌面查看左耳、右耳和充电盒的电量。打开盒盖或取出耳机时，面板会播放对应动画。连接 TWS 5 后，可以直接在面板上切换降噪、通透和关闭模式。
+
+## 安装与使用
+
+1. 在支持蓝牙的 Windows 10 2004 或更高版本、Windows 11 x64 电脑上，从 [Releases](https://github.com/Jackson-Xxc/VivoPopup/releases/latest) 下载 Windows 安装包。
+2. 先在 Windows 蓝牙设置中配对耳机，再启动 VivoPopup。当前适配 vivo TWS 4（深海蓝动画）和 vivo TWS 5（黑色动画），程序按 Windows 记录的设备名称识别型号。
+3. 拖动面板可以调整桌面位置。右上角菜单可以切换登录自启动或退出程序。
+
+## 从源码运行
+
+在 Windows x64 安装包含 Tcl/Tk 的 Python 3.14。以下命令在项目根目录的 PowerShell 中运行。
+
+```powershell
+py -3.14 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe popup.py
+```
+
+## 构建安装包
+
+安装 Inno Setup 6，并将 ISCC.exe 所在目录加入 PATH，或通过环境变量 VIVOPOPUP_ISCC 指定编译器路径。构建脚本会导出多尺寸 ICO，运行单元测试，再编译应用和安装包。
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install PyInstaller==6.22.3
+.\packaging\build.ps1
+```
+
+安装包输出至 release 目录。安装版的状态及诊断记录保存在当前用户的本地应用数据目录。
+
+## 素材
+
+耳机展示动画基于 vivo 产品展示素材制作。VivoPopup 是独立桌面工具，vivo 品牌和产品素材归原权利人所有。

@@ -1,0 +1,208 @@
+import unittest
+from unittest.mock import patch
+from popup import PAIRED, LidTrigger, Popup, DISPLAY_MS, parse_battery
+
+
+def packet(flags):
+    # Synthetic TWS 4 payload with a locally administered test address.
+    value = bytearray.fromhex('08010200000000011361353500797f000000')
+    value[8] = flags
+    return bytes(value)
+
+
+@patch.dict(PAIRED, {bytes.fromhex('020000000001'): 0x79}, clear=True)
+class TriggerTests(unittest.TestCase):
+    def test_open_then_remove_each_earbud(self):
+        trigger = LidTrigger()
+        trigger.update(packet(0x17), 0)
+        self.assertEqual(trigger.update(packet(0x13), 10)['kind'], 'open')
+        self.assertIsNone(trigger.update(packet(0x12), 15))
+        self.assertIsNone(trigger.tick(15.1))
+        self.assertEqual(trigger.tick(15.25), {'kind': 'removed', 'docked': 2})
+        self.assertIsNone(trigger.update(packet(0x12), 18))
+        self.assertIsNone(trigger.tick(19))
+        trigger.update(packet(0x10), 20)
+        self.assertEqual(trigger.tick(21.1), {'kind': 'removed', 'docked': 0})
+        self.assertIsNone(trigger.tick(22))
+
+    def test_transient_radio_state_does_not_show_removal(self):
+        trigger = LidTrigger()
+        trigger.update(packet(0x13), 0)
+        trigger.update(packet(0x12), 1)
+        trigger.update(packet(0x13), 1.1)
+        self.assertIsNone(trigger.tick(3))
+
+    def test_opening_fluctuation_keeps_short_grace_period(self):
+        trigger = LidTrigger()
+        trigger.update(packet(0x17), 0)
+        trigger.update(packet(0x13), 1)
+        trigger.update(packet(0x12), 1.05)
+        self.assertIsNone(trigger.tick(1.30))
+        trigger.update(packet(0x13), 1.4)
+        self.assertIsNone(trigger.tick(1.6))
+
+    def test_putting_back_cancels_pending_removal(self):
+        trigger = LidTrigger()
+        trigger.update(packet(0x13), 0)
+        trigger.update(packet(0x12), 1)
+        self.assertEqual(trigger.update(packet(0x13), 1.4)['kind'], 'returned')
+        trigger.update(packet(0x17), 1.5)
+        self.assertIsNone(trigger.tick(3))
+
+    def test_starting_with_removed_earbuds_does_not_popup(self):
+        trigger = LidTrigger()
+        self.assertIsNone(trigger.update(packet(0x10), 0))
+        self.assertIsNone(trigger.tick(10))
+
+    def test_close_empty_case_does_not_hide_removed_popup(self):
+        trigger = LidTrigger()
+        trigger.update(packet(0x10), 0)
+        self.assertIsNone(trigger.update(packet(0x14), 2))
+
+    def test_ignore_unrelated_packets(self):
+        trigger = LidTrigger()
+        trigger.update(packet(0x13), 0)
+        foreign = bytearray(packet(0x10))
+        foreign[2] = 0xAA
+        self.assertIsNone(trigger.update(bytes(foreign), 2))
+        self.assertIsNone(trigger.update(b'\x08\xfe', 3))
+        self.assertIsNone(trigger.tick(5))
+
+    def test_tws5_v2_extended_model_and_battery(self):
+        from unittest.mock import patch
+        from popup import classify, PAIRED
+        sample=bytes.fromhex('0802020000000002135c5b5904ff7f00c100')
+        with patch.dict(PAIRED,{sample[2:8]:0xc0}):
+            self.assertEqual(classify(sample),'open')
+            self.assertEqual(parse_battery(sample),{'left':89,'right':91,'case':92})
+            self.assertIsNone(classify(sample[:-2]))
+            self.assertIsNone(classify(sample[:-2]+bytes((255,255))))
+
+    def test_battery_fields_and_invalid_values(self):
+        # Native vivo TwsParserV1 defines case/right/left at offsets 9/10/11.
+        data = bytearray(packet(0x13))
+        data[9:12] = bytes([86, 72, 93])
+        self.assertEqual(parse_battery(data), {'left': 93, 'right': 72, 'case': 86})
+        data[9:12] = bytes([255, 0, 101])
+        self.assertEqual(parse_battery(data), {'left': None, 'right': 0, 'case': None})
+        self.assertIsNone(parse_battery(b'\x08\x01'))
+
+    def test_case_stays_visible_and_other_ear_stays_docked(self):
+        from official_player import render_pose, motion_layout
+        for pose in [(1,0,0), (1,.25,0), (1,.5,0), (1,1,0), (1,1,1)]:
+            layout = motion_layout(pose)
+            x,y,scale = layout['case']
+            self.assertGreaterEqual(x, 0)
+            self.assertLessEqual(x+round(134*scale), 312)
+            self.assertLessEqual(y+round(114*scale), 160)
+            picture = render_pose(pose)
+            self.assertEqual(picture.size, (312,160))
+            self.assertLess(max(picture.getpixel((x+round(67*scale), y+round(75*scale)))[:3]), 180)
+            for ex,ey,ew,eh in layout['ears'].values():
+                self.assertGreaterEqual(ex, 0)
+                self.assertGreaterEqual(ey, 0)
+                self.assertLessEqual(ex+ew, 312)
+                self.assertLessEqual(ey+eh, 160)
+        one = motion_layout((1,1,0))
+        x,y,scale = one['case']
+        self.assertAlmostEqual((one['ears']['right'][0]-x)/scale, 67, delta=1)
+        self.assertAlmostEqual((one['ears']['right'][1]-y)/scale, 6, delta=1)
+        both = motion_layout((1,1,1))
+        self.assertEqual(both['ears']['left'][1], both['ears']['right'][1])
+        self.assertLess(both['ears']['left'][0]+54, both['ears']['right'][0])
+        self.assertLess(both['ears']['right'][0]+54, both['case'][0])
+
+    def test_tws5_side_by_side_and_remaining_ear(self):
+        from official_player import render_tws5,tws5_layer
+        rest=tws5_layer('frame-51')
+        self.assertEqual(render_tws5((1,0,0),True).tobytes(),rest.tobytes())
+        for left,right in ((1,0),(0,1),(1,1)):
+            frame=render_tws5((1,left,right),True)
+            # The complete lower case is on the right and never disappears.
+            self.assertEqual(frame.crop((188,83,278,115)).tobytes(),rest.crop((110,83,200,115)).tobytes())
+            for amount,column in ((left,(18,30,74,125)),(right,(89,25,149,125))):
+                self.assertEqual(bool(frame.crop(column).getbbox()),bool(amount))
+            if not right:
+                self.assertEqual(frame.crop((239,55,273,75)).tobytes(),rest.crop((161,55,195,75)).tobytes())
+
+    def test_tws5_lid_center_stays_intact_during_one_ear_lift(self):
+        from official_player import render_tws5,tws5_layer
+        rim=(150,37,162,48)
+        expected=tws5_layer('frame-51').crop(rim).tobytes()
+        for amount in (.08,.2,.34,.41,.42,.421):
+            for ears in ((amount,0),(0,amount)):
+                self.assertEqual(render_tws5((1,*ears),True).crop(rim).tobytes(),expected)
+
+    def test_compact_layout_and_fixed_battery_row(self):
+        from official_player import motion_layout
+        start = motion_layout((1, 0, 0))
+        middle = motion_layout((1, .25, 0))
+        end = motion_layout((1, 1, 1))
+        self.assertEqual(start['height'], 306)
+        self.assertEqual(end['height'], 306)
+        # In screen coordinates the case stays fixed while the panel expands.
+        self.assertEqual(start['batteries']['case'][1]-start['height'],
+                         middle['batteries']['case'][1]-middle['height'])
+        for name in ('left', 'right', 'case'):
+            for layout in (middle, end):
+                self.assertEqual(layout['batteries'][name][1]-layout['height'],
+                                 start['batteries'][name][1]-start['height'])
+                self.assertEqual(layout['batteries'][name][0], start['batteries'][name][0])
+        self.assertEqual([end['batteries'][n][0] for n in ('left','right','case')], [60,145,260])
+        # No late position jump around the old 95% threshold.
+        a, b = motion_layout((1, .94, 0)), motion_layout((1, .96, 0))
+        self.assertLess(abs(a['batteries']['left'][1]-b['batteries']['left'][1]), 8)
+
+    def test_battery_readings_remain_visible_during_removal(self):
+        popup = Popup()
+        try:
+            popup.player.display('full', 42)
+            popup.update_battery({'left': 93, 'right': 72, 'case': 84})
+            popup.player.play({'kind': 'removed', 'docked': 2})
+            self.assertEqual(popup.canvas.itemcget(popup.battery_items['left']['number'], 'state'), 'normal')
+            # Incoming battery updates keep all three readings visible mid-animation.
+            popup.update_battery({'left': 92, 'right': 72, 'case': 84})
+            for canvas_item in popup.canvas.find_withtag('battery_left'):
+                self.assertEqual(popup.canvas.itemcget(canvas_item, 'state'), 'normal')
+            self.assertEqual(popup.canvas.itemcget(popup.battery_items['right']['number'], 'state'), 'normal')
+            self.assertEqual(popup.canvas.itemcget(popup.battery_items['case']['number'], 'state'), 'normal')
+            popup.root.after(650, popup.root.quit)
+            popup.root.mainloop()
+            self.assertEqual(popup.canvas.itemcget(popup.battery_items['left']['number'], 'state'), 'normal')
+            self.assertEqual(popup.canvas.itemcget(popup.battery_items['left']['number'], 'text'), '92%')
+        finally:
+            popup.player.cancel()
+            popup.root.destroy()
+
+    def test_official_animation_finishes_and_interrupts(self):
+        self.assertEqual(DISPLAY_MS, 20000)
+        popup = Popup()
+        try:
+            popup.player.play({"kind": "removed", "docked": 0})
+            popup.root.after(700, popup.root.quit)
+            popup.root.mainloop()
+            self.assertEqual(popup.player.pose, (1.0, 1.0, 1.0))
+            self.assertIsNone(popup.player.timer)
+            popup.player.play({"kind": "returned", "docked": 3})
+            popup.root.after(70, lambda: popup.player.play({"kind": "close", "docked": 3}))
+            popup.root.after(750, popup.root.quit)
+            popup.root.mainloop()
+            self.assertEqual(popup.player.pose, (0.0, 0.0, 0.0))
+            self.assertIsNone(popup.player.timer)
+            popup.player.play({"kind": "removed", "docked": 2})
+            popup.root.after(700, popup.root.quit)
+            popup.root.mainloop()
+            self.assertEqual(popup.player.pose, (1.0, 1.0, 0.0))
+            left_y = popup.canvas.coords(popup.battery_items['left']['number'])[1]
+            right_y = popup.canvas.coords(popup.battery_items['right']['number'])[1]
+            case_y = popup.canvas.coords(popup.battery_items['case']['number'])[1]
+            self.assertEqual(left_y, 244)
+            self.assertEqual(right_y, 244)
+            self.assertEqual(case_y, 244)
+        finally:
+            popup.player.cancel()
+            popup.root.destroy()
+
+
+if __name__ == '__main__':
+    unittest.main()
