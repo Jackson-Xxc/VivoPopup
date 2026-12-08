@@ -247,7 +247,8 @@ class Popup:
         self.canvas = tk.Canvas(self.root, width=344, height=WINDOW_HEIGHT, bg="#ff00fe", highlightthickness=0)
         self.canvas.pack()
         self.timer = None
-        self.battery_observed = None
+        self.position_from_query = False
+        self.position_observed = None
         self.battery_readings = {}
         self.battery_saved = 0
         self.next_battery_check = 0
@@ -360,7 +361,7 @@ class Popup:
     def current_battery(self):
         return {name:item['value'] for name,item in self.battery_items.items()}
 
-    def check_connected_battery(self):
+    def check_connected_status(self):
         if not self.headset_connected or profiles.active != 0xc0 or self.address is None:
             return
         now = time.monotonic()
@@ -371,23 +372,33 @@ class Popup:
         last_ear_update = min(self.battery_readings.get(side, [None, 0])[1]
                               for side in ('left', 'right'))
         remaining = BATTERY_QUERY_INTERVAL - (time.time() - last_ear_update)
-        if remaining > 0:
-            self.next_battery_check = now + min(remaining, BATTERY_QUERY_INTERVAL)
+        pose_remaining = (self.position_observed + BATTERY_QUERY_INTERVAL - now
+                          if self.position_observed is not None else 0)
+        if remaining > 0 and pose_remaining > 0:
+            self.next_battery_check = now + min(remaining, pose_remaining, BATTERY_QUERY_INTERVAL)
             return
         self.next_battery_check = now + BATTERY_QUERY_INTERVAL
         self.query_pending = True
         address, session = self.address, self.battery_session
 
         def read():
-            from classic_control import classic_battery
+            from classic_control import control_channel, read_battery, read_docked
             values = {}
+            docked = None
             try:
-                values = classic_battery(address)
+                with control_channel(address) as exchange:
+                    if remaining <= 0:
+                        try:
+                            values = read_battery(exchange)
+                        except (OSError, ValueError) as exc:
+                            record('battery_query_error', message=str(exc))
+                    if pose_remaining <= 0:
+                        docked = read_docked(exchange)
             except (OSError, ValueError) as exc:
-                record('battery_query_error', message=str(exc))
+                record('status_query_error', message=str(exc))
             finally:
-                self.messages.put(dict(kind='battery_query', address=address,
-                                       session=session, values=values))
+                self.messages.put(dict(kind='status_query', address=address, session=session,
+                                       started=now, values=values, docked=docked))
 
         threading.Thread(target=read, daemon=True).start()
 
@@ -492,7 +503,9 @@ class Popup:
     def draw_native(self):
         if self.frost:
             from frosted_window import render_content
-            state={'closed':'充电盒已合上','open':'充电盒已打开','undocked':'耳机已取出'}
+            removed = {0: '双耳已取出', 1: '右耳已取出', 2: '左耳已取出'}
+            state={'closed':removed.get(self.last_docked, '充电盒已合上'),'open':'充电盒已打开','docked':'双耳已入盒',
+                   'undocked':removed.get(self.last_docked, '耳机已取出')}
             subtitle=(self.noise_hint or state.get(self.headset_state,'已连接')) if self.headset_connected else (state[self.headset_state]+' · 未连接' if self.headset_state in ('open','undocked') else '未连接')
             self.frost.draw_image(render_content(self.player.pose,self.current_battery(),subtitle,
                 True,not self.frost.theme[1],self.headset_connected,self.noise_state,self.address is not None,self.thumb,
@@ -530,6 +543,18 @@ class Popup:
         kind='close' if self.headset_state=='closed' and self.last_docked==3 else 'open'
         self.player.play({'kind':kind,'docked':self.last_docked})
 
+    def apply_docked_report(self, docked, started):
+        if docked is None or (self.position_observed is not None and self.position_observed > started):
+            return
+        self.position_observed = time.monotonic()
+        self.position_from_query = True
+        if self.headset_state is not None and self.last_docked == docked:
+            return
+        self.headset_state = 'docked' if docked == 3 else 'undocked'
+        self.last_docked = docked
+        self.play_known_pose()
+        self.draw_native()
+
     def close_case(self):
         self.player.play({'kind':'close','docked':3})
 
@@ -555,19 +580,24 @@ class Popup:
             elif action["kind"] == "close":
                 self.close_case()
             elif action["kind"] == "battery":
-                first_state = self.headset_state is None
+                first_state = (self.headset_state is None or
+                               (self.position_from_query and (self.last_docked != action['docked']
+                                or self.headset_state != action['state'])))
+                self.position_from_query = False
+                self.position_observed = action['observed']
                 self.headset_state = action['state']
                 self.last_docked = action['docked']
                 if first_state:
                     self.play_known_pose()
-                self.battery_observed = action["observed"]
                 self.receive_battery(action["values"])
-            elif action['kind'] == 'battery_query':
+            elif action['kind'] == 'status_query':
                 self.query_pending = False
                 if (self.headset_connected and action['session'] == self.battery_session
-                        and action['address'] == self.address and action['values']):
-                    self.receive_battery(action['values'])
-                    record('battery_query', values=action['values'])
+                        and action['address'] == self.address):
+                    if action['values']:
+                        self.receive_battery(action['values'])
+                    self.apply_docked_report(action['docked'], action['started'])
+                    record('status_query', values=action['values'], docked=action['docked'])
             elif action['kind']=='profile':
                 if self.address != action['address']:
                     self.cancel_slide()
@@ -584,7 +614,8 @@ class Popup:
                     self.noise_busy=False
                     self.noise_hint=''
                     self.last_docked=3
-                    self.battery_observed = None
+                    self.position_from_query = False
+                    self.position_observed = None
                     self.load_battery()
                     self.draw_native()
             elif action['kind']=='noise':
@@ -603,6 +634,12 @@ class Popup:
                 if action['connected'] and profiles.active==0xc0:
                     self.request_noise()
                 if not action['connected']:
+                    if self.position_from_query:
+                        self.position_from_query = False
+                        self.position_observed = None
+                        self.headset_state = None
+                        self.player.cancel()
+                        self.player.display('full',0)
                     self.cancel_slide()
                     self.noise_state=None
                     self.noise_hint=''
@@ -610,16 +647,16 @@ class Popup:
             elif action["kind"] == "quit":
                 self.quit()
                 return
-        if self.battery_observed is not None and time.monotonic() - self.battery_observed > BATTERY_MAX_AGE:
+        if self.position_observed is not None and time.monotonic() - self.position_observed > BATTERY_MAX_AGE:
             if not self.headset_connected:
                 self.headset_state=None
                 self.player.cancel()
                 self.player.display('full',0)
-                self.battery_observed = None
+                self.position_observed = None
                 self.draw_native()
         if self.stale_battery() != self.previous_readings:
             self.refresh_battery()
-        self.check_connected_battery()
+        self.check_connected_status()
         self.root.after(20, self.poll)
 
     def quit(self):

@@ -59,9 +59,15 @@ def control_channel(address):
         yield exchange
 
 
-def classic_battery(address):
-    with control_channel(address) as exchange:
-        reply = exchange(27, 0x0207, version=4)
+def read_docked(exchange):
+    reply = exchange(27, 0x020d)
+    if len(reply) != 1 or reply[0] > 15 or (reply[0] & (reply[0] >> 2) & 3):
+        raise ValueError('入盒状态无效')
+    return reply[0] & 3
+
+
+def read_battery(exchange):
+    reply = exchange(27, 0x0207, version=4)
     if len(reply) < 3:
         raise ValueError('电量回报不完整')
     return {name: value if value <= 100 else None

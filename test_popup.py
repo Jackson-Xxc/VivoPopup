@@ -158,32 +158,52 @@ class TriggerTests(unittest.TestCase):
         panel.address = bytes.fromhex('020000000002')
         panel.headset_connected = True
         panel.noise_busy = panel.query_pending = False
+        panel.position_observed = 490
         panel.next_battery_check = panel.battery_session = 0
         panel.battery_readings = {'left': [60, 990], 'right': [63, 990]}
         with patch('popup.profiles.active', 0xc0), patch('popup.threading.Thread') as thread:
             with patch('popup.time.time', return_value=1000), patch('popup.time.monotonic', return_value=500):
-                panel.check_connected_battery()
+                panel.check_connected_status()
                 thread.assert_not_called()
                 self.assertEqual(panel.next_battery_check, 580)
             with patch('popup.time.time', return_value=1080), patch('popup.time.monotonic', return_value=580):
-                panel.check_connected_battery()
-                panel.check_connected_battery()
+                panel.check_connected_status()
+                panel.check_connected_status()
                 thread.return_value.start.assert_called_once()
             panel.query_pending = panel.headset_connected = False
             panel.next_battery_check = 0
-            panel.check_connected_battery()
+            panel.check_connected_status()
             thread.return_value.start.assert_called_once()
 
+    def test_query_recovers_both_earbuds_out_and_respects_newer_advertisement(self):
+        from unittest.mock import Mock
+        from classic_control import read_docked
+        panel = Popup.__new__(Popup)
+        panel.position_observed = panel.headset_state = None
+        panel.last_docked = 3
+        panel.player = Mock()
+        panel.draw_native = Mock()
+        exchange = Mock(return_value=bytes([12]))
+        with patch('popup.time.monotonic', return_value=110):
+            panel.apply_docked_report(read_docked(exchange), 100)
+            panel.player.play.assert_called_once_with({'kind': 'open', 'docked': 0})
+            self.assertEqual(panel.headset_state, 'undocked')
+            panel.apply_docked_report(3, 105)
+            self.assertEqual(panel.last_docked, 0)
+            for flags, expected in [(1, 1), (2, 2), (3, 3)]:
+                exchange.return_value = bytes([flags])
+                self.assertEqual(read_docked(exchange), expected)
+
     def test_active_battery_ignores_missing_case_and_accepts_zero(self):
-        from classic_control import classic_battery
+        from classic_control import read_battery
         with patch('classic_control.control_channel') as channel:
             exchange = channel.return_value.__enter__.return_value
             exchange.return_value = bytes([0, 63, 255, 0])
-            self.assertEqual(classic_battery(b'addr'), {'left': 0, 'right': 63, 'case': None})
+            self.assertEqual(read_battery(exchange), {'left': 0, 'right': 63, 'case': None})
             exchange.assert_called_once_with(27, 0x0207, version=4)
             exchange.return_value = bytes([90, 72])
             with self.assertRaises(ValueError):
-                classic_battery(b'addr')
+                read_battery(exchange)
 
     def test_silent_connected_headset_retains_readings_and_refreshes_each_component(self):
         import tempfile
