@@ -153,6 +153,30 @@ class TriggerTests(unittest.TestCase):
         a, b = motion_layout((1, .94, 0)), motion_layout((1, .96, 0))
         self.assertLess(abs(a['batteries']['left'][1]-b['batteries']['left'][1]), 8)
 
+    def test_silent_connected_headset_retains_readings_and_refreshes_each_component(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as folder, patch('popup.DATA_ROOT', Path(folder)):
+            panel = Popup.__new__(Popup)
+            panel.address = bytes.fromhex('020000000001')
+            panel.battery_items = dict.fromkeys(('left', 'right', 'case'))
+            panel.update_battery = Mock()
+            panel.headset_connected = True
+            with patch('popup.time.time', return_value=1000):
+                panel.load_battery()
+                panel.receive_battery({'left': 69, 'right': 72, 'case': 100})
+            with patch('popup.time.time', return_value=1121):
+                panel.load_battery()
+                panel.update_battery.assert_called_with({'left': 69, 'right': 72, 'case': 100})
+                self.assertEqual(panel.previous_readings, {'left', 'right', 'case'})
+                panel.receive_battery({'left': 0, 'right': None, 'case': None})
+                panel.update_battery.assert_called_with({'left': 0, 'right': 72, 'case': 100})
+                self.assertEqual(panel.previous_readings, {'right', 'case'})
+                panel.address = bytes.fromhex('020000000002')
+                panel.load_battery()
+                panel.update_battery.assert_called_with({})
+
     def test_battery_readings_remain_visible_during_removal(self):
         popup = Popup()
         try:

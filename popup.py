@@ -247,6 +247,9 @@ class Popup:
         self.canvas.pack()
         self.timer = None
         self.battery_observed = None
+        self.battery_readings = {}
+        self.battery_saved = 0
+        self.previous_readings = set()
         self.panel_height = WINDOW_HEIGHT
         self.work_area = None
         self.paint()
@@ -294,8 +297,53 @@ class Popup:
         self.player.on_pose = self.position_batteries
         self.footer = c.create_text(172, WINDOW_HEIGHT-18, text="深海蓝 · 点击关闭", fill="#718096", font=("Microsoft YaHei UI", 9))
 
-    def update_battery(self, values, observed=None):
-        self.battery_observed = observed
+    def load_battery(self):
+        path = DATA_ROOT / f'battery-{self.address.hex()}.json'
+        try:
+            saved = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            saved = {}
+        self.battery_readings = {
+            name: entry for name, entry in (saved.items() if isinstance(saved, dict) else ())
+            if name in self.battery_items and isinstance(entry, list) and len(entry) == 2
+            and type(entry[0]) is int and 0 <= entry[0] <= 100
+            and type(entry[1]) in (int, float) and 0 < entry[1] <= time.time()
+        }
+        self.battery_saved = 0
+        self.refresh_battery()
+
+    def receive_battery(self, values):
+        now = time.time()
+        changed = False
+        received = False
+        for name in self.battery_items:
+            value = values.get(name)
+            if value is None:
+                continue
+            received = True
+            changed |= self.battery_readings.get(name, [None])[0] != value
+            self.battery_readings[name] = [value, now]
+        if received and (changed or now - self.battery_saved >= 60):
+            path = DATA_ROOT / f'battery-{self.address.hex()}.json'
+            temp = path.with_suffix('.tmp')
+            try:
+                temp.write_text(json.dumps(self.battery_readings), encoding='utf-8')
+                temp.replace(path)
+            except OSError:
+                pass
+            self.battery_saved = now
+        self.refresh_battery()
+
+    def refresh_battery(self):
+        self.previous_readings = self.stale_battery()
+        self.update_battery({name: entry[0] for name, entry in self.battery_readings.items()})
+
+    def stale_battery(self):
+        now = time.time()
+        return {name for name, (_, observed) in self.battery_readings.items()
+                if not self.headset_connected or now - observed > BATTERY_MAX_AGE}
+
+    def update_battery(self, values):
         for name, item in self.battery_items.items():
             value = values.get(name)
             item["value"] = value
@@ -412,7 +460,8 @@ class Popup:
             state={'closed':'充电盒已合上','open':'充电盒已打开','undocked':'耳机已取出'}
             subtitle=(self.noise_hint or state.get(self.headset_state,'已连接')) if self.headset_connected else (state[self.headset_state]+' · 未连接' if self.headset_state in ('open','undocked') else '未连接')
             self.frost.draw_image(render_content(self.player.pose,self.current_battery(),subtitle,
-                True,not self.frost.theme[1],self.headset_connected,self.noise_state,self.address is not None,self.thumb))
+                True,not self.frost.theme[1],self.headset_connected,self.noise_state,self.address is not None,self.thumb,
+                previous_readings=self.previous_readings))
 
     def is_visible(self):
         return self.frost.visible if self.frost else self.root.state() == 'normal'
@@ -476,7 +525,8 @@ class Popup:
                 self.last_docked = action['docked']
                 if first_state:
                     self.play_known_pose()
-                self.update_battery(action["values"], action["observed"])
+                self.battery_observed = action["observed"]
+                self.receive_battery(action["values"])
             elif action['kind']=='profile':
                 if self.address != action['address']:
                     self.cancel_slide()
@@ -491,7 +541,8 @@ class Popup:
                     self.noise_busy=False
                     self.noise_hint=''
                     self.last_docked=3
-                    self.update_battery({})
+                    self.battery_observed = None
+                    self.load_battery()
                     self.draw_native()
             elif action['kind']=='noise':
                 if action['address']==self.address:
@@ -519,7 +570,10 @@ class Popup:
                 self.headset_state=None
                 self.player.cancel()
                 self.player.display('full',0)
-            self.update_battery({})
+                self.battery_observed = None
+                self.draw_native()
+        if self.stale_battery() != self.previous_readings:
+            self.refresh_battery()
         self.root.after(20, self.poll)
 
     def quit(self):

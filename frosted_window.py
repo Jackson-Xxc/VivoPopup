@@ -120,7 +120,7 @@ def panel_surface(dark, solid):
     return image
 
 
-def render_content(pose, values, subtitle, dark, solid=False, connected=True, mode=None, known=True, thumb=None):
+def render_content(pose, values, subtitle, dark, solid=False, connected=True, mode=None, known=True, thumb=None, previous_readings=()):
     image=panel_surface(dark,solid).copy()
     draw=ImageDraw.Draw(image)
     def box(coords):
@@ -139,7 +139,7 @@ def render_content(pose, values, subtitle, dark, solid=False, connected=True, mo
     image.alpha_composite(product,(81,101))
     for index,(name,label) in enumerate((('left','左耳'),('right','右耳'),('case','充电盒'))):
         x=70+102*index
-        text(x,188,label,11,muted,anchor='mm')
+        text(x,188,label + (' · 上次' if name in previous_readings else ''),11,muted,anchor='mm')
         value=values.get(name)
         text(x,213,f'{value}%' if value is not None else '—',19,fg,True,'mm')
         draw.rounded_rectangle(box((x-28,232,x+28,235)),radius=3,fill='#50585f')
