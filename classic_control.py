@@ -1,4 +1,6 @@
 """Windows classic Bluetooth transport for the paired headset's GAIA service."""
+from contextlib import contextmanager
+from threading import Lock
 import ctypes as C
 import socket
 import struct
@@ -13,13 +15,17 @@ class Endpoint(C.Structure):
                 ('service',C.c_ubyte*16), ('port',C.c_ulong)]
 
 
-def classic_mode(address, requested=None):
+_control_lock = Lock()
+
+
+@contextmanager
+def control_channel(address):
     service=uuid.UUID('00000837-d102-11e1-9b23-00025b00a5a5')
     endpoint=Endpoint(socket.AF_BLUETOOTH,int.from_bytes(address,'big'),
                       (C.c_ubyte*16).from_buffer_copy(service.bytes_le),0)
     winsock=C.windll.ws2_32
     winsock.connect.argtypes=[C.c_size_t,C.c_void_p,C.c_int]
-    with socket.socket(socket.AF_BLUETOOTH,socket.SOCK_STREAM,socket.BTPROTO_RFCOMM) as sock:
+    with _control_lock, socket.socket(socket.AF_BLUETOOTH,socket.SOCK_STREAM,socket.BTPROTO_RFCOMM) as sock:
         sock.setblocking(False)
         result=winsock.connect(sock.fileno(),C.byref(endpoint),C.sizeof(endpoint))
         if result:
@@ -44,12 +50,26 @@ def classic_mode(address, requested=None):
                         if not frame[3] or frame[8]: raise ConnectionError('耳机拒绝了请求')
                         return frame[9:8+frame[3]]
                 left=deadline-time.monotonic()
-                if left<=0: raise TimeoutError('耳机没有回报当前模式')
+                if left<=0: raise TimeoutError('耳机查询超时')
                 sock.settimeout(left)
                 chunk=sock.recv(1024)
                 if not chunk:raise ConnectionError('耳机已断开')
                 buffer.extend(chunk)
         exchange(10,0x0300,version=4)
+        yield exchange
+
+
+def classic_battery(address):
+    with control_channel(address) as exchange:
+        reply = exchange(27, 0x0207, version=4)
+    if len(reply) < 3:
+        raise ValueError('电量回报不完整')
+    return {name: value if value <= 100 else None
+            for name, value in zip(('left', 'right', 'case'), reply)}
+
+
+def classic_mode(address, requested=None):
+    with control_channel(address) as exchange:
         if requested is not None:
             exchange(27,0x0130,bytes((requested,3,1)))
         reply=exchange(27,0x0230,b'\x00')

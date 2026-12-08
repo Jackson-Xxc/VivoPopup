@@ -35,6 +35,7 @@ DISPLAY_MS = 20000
 REMOVAL_CONFIRM_SECONDS = 0.20
 WINDOW_HEIGHT = 306
 BATTERY_MAX_AGE = 120
+BATTERY_QUERY_INTERVAL = 90
 
 
 def parse_battery(data):
@@ -249,6 +250,9 @@ class Popup:
         self.battery_observed = None
         self.battery_readings = {}
         self.battery_saved = 0
+        self.next_battery_check = 0
+        self.battery_session = 0
+        self.query_pending = False
         self.previous_readings = set()
         self.panel_height = WINDOW_HEIGHT
         self.work_area = None
@@ -355,6 +359,37 @@ class Popup:
 
     def current_battery(self):
         return {name:item['value'] for name,item in self.battery_items.items()}
+
+    def check_connected_battery(self):
+        if not self.headset_connected or profiles.active != 0xc0 or self.address is None:
+            return
+        now = time.monotonic()
+        if self.query_pending or self.noise_busy or now < self.next_battery_check:
+            return
+        # Fresh reports from both earbuds already supply the readings we need.
+        # The closed case can be unreachable for the whole listening session.
+        last_ear_update = min(self.battery_readings.get(side, [None, 0])[1]
+                              for side in ('left', 'right'))
+        remaining = BATTERY_QUERY_INTERVAL - (time.time() - last_ear_update)
+        if remaining > 0:
+            self.next_battery_check = now + min(remaining, BATTERY_QUERY_INTERVAL)
+            return
+        self.next_battery_check = now + BATTERY_QUERY_INTERVAL
+        self.query_pending = True
+        address, session = self.address, self.battery_session
+
+        def read():
+            from classic_control import classic_battery
+            values = {}
+            try:
+                values = classic_battery(address)
+            except (OSError, ValueError) as exc:
+                record('battery_query_error', message=str(exc))
+            finally:
+                self.messages.put(dict(kind='battery_query', address=address,
+                                       session=session, values=values))
+
+        threading.Thread(target=read, daemon=True).start()
 
     def request_noise(self, requested=None):
         if self.noise_busy or not self.headset_connected or profiles.active != 0xc0:
@@ -527,10 +562,18 @@ class Popup:
                     self.play_known_pose()
                 self.battery_observed = action["observed"]
                 self.receive_battery(action["values"])
+            elif action['kind'] == 'battery_query':
+                self.query_pending = False
+                if (self.headset_connected and action['session'] == self.battery_session
+                        and action['address'] == self.address and action['values']):
+                    self.receive_battery(action['values'])
+                    record('battery_query', values=action['values'])
             elif action['kind']=='profile':
                 if self.address != action['address']:
                     self.cancel_slide()
                     self.address=action['address']
+                    self.battery_session += 1
+                    self.next_battery_check = 0
                     profiles.active=PAIRED[self.address]
                     self.player.cancel()
                     self.player.display('full',0)
@@ -553,6 +596,8 @@ class Popup:
                         self.noise_hint=action['hint']
                         self.draw_native()
             elif action['kind']=='connection':
+                self.battery_session += 1
+                self.next_battery_check = 0
                 self.headset_connected=action['connected']
                 self.draw_native()
                 if action['connected'] and profiles.active==0xc0:
@@ -574,6 +619,7 @@ class Popup:
                 self.draw_native()
         if self.stale_battery() != self.previous_readings:
             self.refresh_battery()
+        self.check_connected_battery()
         self.root.after(20, self.poll)
 
     def quit(self):

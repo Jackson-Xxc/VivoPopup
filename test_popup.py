@@ -153,6 +153,38 @@ class TriggerTests(unittest.TestCase):
         a, b = motion_layout((1, .94, 0)), motion_layout((1, .96, 0))
         self.assertLess(abs(a['batteries']['left'][1]-b['batteries']['left'][1]), 8)
 
+    def test_battery_query_skips_fresh_earbuds_and_stops_when_disconnected(self):
+        panel = Popup.__new__(Popup)
+        panel.address = bytes.fromhex('020000000002')
+        panel.headset_connected = True
+        panel.noise_busy = panel.query_pending = False
+        panel.next_battery_check = panel.battery_session = 0
+        panel.battery_readings = {'left': [60, 990], 'right': [63, 990]}
+        with patch('popup.profiles.active', 0xc0), patch('popup.threading.Thread') as thread:
+            with patch('popup.time.time', return_value=1000), patch('popup.time.monotonic', return_value=500):
+                panel.check_connected_battery()
+                thread.assert_not_called()
+                self.assertEqual(panel.next_battery_check, 580)
+            with patch('popup.time.time', return_value=1080), patch('popup.time.monotonic', return_value=580):
+                panel.check_connected_battery()
+                panel.check_connected_battery()
+                thread.return_value.start.assert_called_once()
+            panel.query_pending = panel.headset_connected = False
+            panel.next_battery_check = 0
+            panel.check_connected_battery()
+            thread.return_value.start.assert_called_once()
+
+    def test_active_battery_ignores_missing_case_and_accepts_zero(self):
+        from classic_control import classic_battery
+        with patch('classic_control.control_channel') as channel:
+            exchange = channel.return_value.__enter__.return_value
+            exchange.return_value = bytes([0, 63, 255, 0])
+            self.assertEqual(classic_battery(b'addr'), {'left': 0, 'right': 63, 'case': None})
+            exchange.assert_called_once_with(27, 0x0207, version=4)
+            exchange.return_value = bytes([90, 72])
+            with self.assertRaises(ValueError):
+                classic_battery(b'addr')
+
     def test_silent_connected_headset_retains_readings_and_refreshes_each_component(self):
         import tempfile
         from pathlib import Path
