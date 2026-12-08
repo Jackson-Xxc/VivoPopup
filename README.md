@@ -7,8 +7,12 @@ VivoPopup 是适用于 Windows 的 vivo 耳机桌面面板。把耳机与电脑�
 ## 安装与使用
 
 1. 在支持蓝牙的 Windows 10 2004 或更高版本、Windows 11 x64 电脑上，从 [Releases](https://github.com/Jackson-Xxc/VivoPopup/releases/latest) 下载 Windows 安装包。
-2. 先在 Windows 蓝牙设置中配对耳机，再启动 VivoPopup。当前适配 vivo TWS 4（深海蓝动画）和 vivo TWS 5（黑色动画），程序按 Windows 记录的设备名称识别型号。
+2. 先在 Windows 蓝牙设置中配对耳机，再启动 VivoPopup。程序按 Windows 记录的设备名称识别型号。
 3. 拖动面板可以调整桌面位置。右上角菜单可以切换登录自启动或退出程序。
+
+## 弹窗配色
+
+弹窗动画按型号使用固定配色。vivo TWS 4 始终显示深海蓝，vivo TWS 5 始终显示黑色。即使连接同型号的其他配色，动画也沿用该型号的固定颜色。其他配色的设备兼容性尚未实机验证。
 
 ## 从源码运行
 
