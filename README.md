@@ -4,7 +4,7 @@
 
 VivoPopup 是适用于 Windows 的 vivo 耳机桌面面板。把耳机与电脑配对后，可以在桌面查看左耳、右耳和充电盒的电量。打开盒盖或取出耳机时，面板会播放对应动画。连接 TWS 5 后，可以直接在面板上切换降噪、通透和关闭模式。
 
-![vivo TWS 5 桌面弹窗，显示左耳、右耳及充电盒的上次电量，当前选中通透模式](docs/screenshots/tws5-panel-1.4.4.png)
+![vivo TWS 5 实机弹窗：双耳已取出，面板显示三项电量并选中通透模式](docs/screenshots/tws5-panel-1.4.6.png)
 
 ## 安装与使用
 
