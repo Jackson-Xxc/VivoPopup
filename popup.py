@@ -278,7 +278,8 @@ class Popup:
         self.slide_timer = None
         self.headset_state = None
         self.headset_connected = False
-        self.last_docked = 3
+        self.last_docked = None
+        self.last_lid_report = None
         self.messages = queue.Queue()
         self.stopping = threading.Event()
         self.root = tk.Tk()
@@ -441,14 +442,20 @@ class Popup:
 
             def query(exchange):
                 nonlocal values, docked, pose_started
+                if need_pose:
+                    pose_started = time.monotonic()
+                    try:
+                        docked = read_docked(exchange)
+                    except (OSError, ValueError) as exc:
+                        record('pose_query_error', message=str(exc))
+                    else:
+                        self.messages.put(dict(kind='docked_report', address=address, session=session,
+                                               docked=docked, observed=pose_started))
                 if need_battery:
                     try:
                         values = read_battery(exchange)
                     except (OSError, ValueError) as exc:
                         record('battery_query_error', message=str(exc))
-                if need_pose:
-                    pose_started = time.monotonic()
-                    docked = read_docked(exchange)
             try:
                 control.call(query)
             except (OSError, ValueError) as exc:
@@ -652,6 +659,18 @@ class Popup:
         self.play_known_pose()
         self.draw_native()
 
+    def preview_case_connection(self, connected):
+        # A link change is only a visual hint. Never assign a measured lid state
+        # from it, and let a recent lid advertisement take precedence.
+        if profiles.active != 0xc0 or self.last_docked != 3:
+            return
+        if self.last_lid_report is not None and time.monotonic() - self.last_lid_report < 1:
+            return
+        self.headset_state = None
+        kind = 'open' if connected else 'close'
+        self.player.play({'kind': kind, 'docked': 3})
+        record('case_connection_preview', reason=kind)
+
     def close_case(self):
         self.player.play({'kind':'close','docked':3})
 
@@ -690,6 +709,8 @@ class Popup:
                 first_state = (lid_changed or self.headset_state is None or
                                (self.position_from_query and (self.last_docked != action['docked']
                                 or self.headset_state != action['state'])))
+                if action['state'] in ('open', 'closed'):
+                    self.last_lid_report = action['observed']
                 self.position_from_query = False
                 self.schedule_pose_check(action['docked'], action['observed'])
                 self.position_observed = action['observed']
@@ -704,7 +725,8 @@ class Popup:
                         and action['address'] == self.address):
                     if action['values']:
                         self.receive_battery(action['values'])
-                    self.apply_docked_report(action['docked'], action['started'])
+                    if action['docked'] is None and self.headset_state is None:
+                        self.next_pose_check = min(self.next_pose_check, time.monotonic() + 2)
                     record('status_query', values=action['values'], docked=action['docked'])
             elif action['kind']=='profile':
                 if self.address != action['address']:
@@ -722,7 +744,8 @@ class Popup:
                     self.noise_state=None
                     self.noise_busy=False
                     self.noise_hint=''
-                    self.last_docked=3
+                    self.last_docked=None
+                    self.last_lid_report=None
                     self.position_from_query = False
                     self.position_observed = None
                     self.load_battery()
@@ -745,7 +768,10 @@ class Popup:
                 self.close_control()
                 self.battery_session += 1
                 self.next_battery_check = self.next_pose_check = 0
+                was_connected = self.headset_connected
                 self.headset_connected=action['connected']
+                if was_connected != self.headset_connected:
+                    self.preview_case_connection(self.headset_connected)
                 self.draw_native()
                 if action['connected'] and profiles.active==0xc0:
                     self.start_control()
@@ -754,9 +780,7 @@ class Popup:
                         self.position_from_query = False
                         self.position_observed = None
                         self.headset_state = None
-                        if self.last_docked == 3:
-                            self.close_case()
-                        else:
+                        if self.last_docked != 3:
                             self.player.cancel()
                             self.player.display('full',0)
                     self.cancel_slide()

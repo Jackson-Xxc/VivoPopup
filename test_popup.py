@@ -335,7 +335,7 @@ class TriggerTests(unittest.TestCase):
                 panel.player.draw = Mock()
                 panel.player.play({'kind':'open', 'docked':3})
                 tick = root.after.call_args.args[1]
-                clock.return_value = 10.15
+                clock.return_value = 10.10
                 tick()
                 halfway = panel.player.pose
                 self.assertAlmostEqual(halfway[0], .5)
@@ -350,6 +350,28 @@ class TriggerTests(unittest.TestCase):
         finally:
             panel.player.cancel()
             panel.root.destroy()
+
+    def test_reconnect_animates_before_control_handshake_and_accepts_real_dock_report(self):
+        from unittest.mock import Mock
+        panel = Popup.__new__(Popup)
+        panel.player, panel.draw_native = Mock(), Mock()
+        panel.position_observed = panel.last_lid_report = 10
+        panel.last_docked, panel.headset_state = 3, 'closed'
+        with patch('headset_profiles.active', 0xc0), patch('popup.record'), patch('popup.time.monotonic', return_value=20):
+            panel.preview_case_connection(True)
+            panel.player.play.assert_called_once_with({'kind':'open', 'docked':3})
+            self.assertIsNone(panel.headset_state)
+            panel.preview_case_connection(False)
+            panel.player.play.assert_called_with({'kind':'close', 'docked':3})
+            panel.apply_docked_report(2, 21)
+            panel.player.play.assert_called_with({'kind':'open', 'docked':2})
+            panel.player.reset_mock()
+            for mask in (None, 0, 1, 2):
+                panel.last_docked = mask
+                panel.preview_case_connection(True)
+            panel.last_docked, panel.last_lid_report = 3, 19.9
+            panel.preview_case_connection(False)
+            panel.player.play.assert_not_called()
 
     def test_windows_notification_wakes_connection_watcher(self):
         import asyncio

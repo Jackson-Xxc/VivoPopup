@@ -227,7 +227,7 @@ class OfficialPlayer:
         if video:
             distance=max(abs(a-b) for a,b in zip(prior,target))
             if prior[0] != target[0]:
-                duration = max(.08, (.30 if target[0] else .24) * distance)
+                duration = max(.08, (.20 if target[0] else .16) * distance)
             else:
                 duration = max(.12, .66 * distance)
         started = time.monotonic()
