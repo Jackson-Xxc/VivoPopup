@@ -110,6 +110,34 @@ def record(kind, **fields):
                                  "event": kind, **fields}, ensure_ascii=False) + "\n")
 
 
+class PanelMessages(queue.Queue):
+    wake = None
+
+    def put(self, item, block=True, timeout=None):
+        super().put(item, block, timeout)
+        if self.wake is not None:
+            try:
+                self.wake()
+            except (tk.TclError, RuntimeError):
+                # The application can close while a Bluetooth callback is pending.
+                pass
+
+
+def current_payload(adv):
+    # Bleak merges the last advertisement and scan response. Inspect the newer
+    # event so a previous response cannot hide a fresh lid transition.
+    platform = adv.platform_data
+    if len(platform) == 2 and hasattr(platform[1], 'scan'):
+        events = [event for event in platform[1] if event is not None]
+        if events:
+            newest = max(events, key=lambda event: event.timestamp)
+            for entry in newest.advertisement.manufacturer_data:
+                if entry.company_id == 0x0837:
+                    return bytes(entry.data)
+            return b''
+    return adv.manufacturer_data.get(0x0837, b'')
+
+
 async def scan(messages, stopping, selected):
     trigger = LidTrigger()
     previous_address = None
@@ -123,7 +151,7 @@ async def scan(messages, stopping, selected):
     def receive(device, adv):
         nonlocal seen, last_seen, last_payload, last_battery, last_battery_sent, trigger, previous_address
         nonlocal last_pose_report
-        data = adv.manufacturer_data.get(0x0837, b"")
+        data = current_payload(adv)
         state = classify(data)
         if state is None:
             return
@@ -278,9 +306,10 @@ class Popup:
         self.slide_timer = None
         self.headset_state = None
         self.headset_connected = False
+        self.worn_mask = 0
         self.last_docked = None
         self.last_lid_report = None
-        self.messages = queue.Queue()
+        self.messages = PanelMessages()
         self.stopping = threading.Event()
         self.root = tk.Tk()
         self.root.withdraw()
@@ -435,7 +464,7 @@ class Popup:
         control = self.control
 
         def read():
-            from classic_control import read_battery, read_docked
+            from classic_control import read_battery, read_position
             values = {}
             docked = None
             pose_started = now
@@ -445,12 +474,13 @@ class Popup:
                 if need_pose:
                     pose_started = time.monotonic()
                     try:
-                        docked = read_docked(exchange)
+                        position = read_position(exchange)
+                        docked = position & 3
                     except (OSError, ValueError) as exc:
                         record('pose_query_error', message=str(exc))
                     else:
                         self.messages.put(dict(kind='docked_report', address=address, session=session,
-                                               docked=docked, observed=pose_started))
+                                               docked=position, observed=pose_started))
                 if need_battery:
                     try:
                         values = read_battery(exchange)
@@ -603,6 +633,8 @@ class Popup:
             state={'closed':removed.get(self.last_docked, '充电盒已合上'),'open':'充电盒已打开','docked':'双耳已入盒',
                    'undocked':removed.get(self.last_docked, '耳机已取出')}
             subtitle=(self.noise_hint or state.get(self.headset_state,'已连接')) if self.headset_connected else (state[self.headset_state]+' · 未连接' if self.headset_state in ('open','undocked') else '未连接')
+            if self.headset_connected and self.worn_mask and not self.noise_hint:
+                subtitle = {1: '左耳已佩戴', 2: '右耳已佩戴', 3: '双耳已佩戴'}[self.worn_mask]
             self.frost.draw_image(render_content(self.player.pose,self.current_battery(),subtitle,
                 True,not self.frost.theme[1],self.headset_connected,self.noise_state,self.address is not None,self.thumb,
                 previous_readings=self.previous_readings))
@@ -646,13 +678,19 @@ class Popup:
         else:
             self.next_pose_check = observed + BATTERY_QUERY_INTERVAL
 
-    def apply_docked_report(self, docked, started):
-        if docked is None or (self.position_observed is not None and self.position_observed > started):
+    def apply_docked_report(self, position, started):
+        if position is None or (self.position_observed is not None and self.position_observed > started):
             return
+        docked = position & 3
+        worn = position >> 2
+        wear_changed = self.worn_mask != worn
+        self.worn_mask = worn
         self.position_observed = started
         self.schedule_pose_check(docked, self.position_observed)
         self.position_from_query = True
         if self.headset_state is not None and self.last_docked == docked:
+            if wear_changed:
+                self.draw_native()
             return
         self.headset_state = 'docked' if docked == 3 else 'undocked'
         self.last_docked = docked
@@ -687,6 +725,22 @@ class Popup:
             self.reveal()
         if self.frost:
             self.frost.drain_events()
+        self.drain_messages()
+        if self.stopping.is_set():
+            return
+        if self.position_observed is not None and time.monotonic() - self.position_observed > BATTERY_MAX_AGE:
+            if not self.headset_connected:
+                self.headset_state=None
+                self.player.cancel()
+                self.player.display('full',0)
+                self.position_observed = None
+                self.draw_native()
+        if self.stale_battery() != self.previous_readings:
+            self.refresh_battery()
+        self.check_connected_status()
+        self.root.after(20, self.poll)
+
+    def drain_messages(self, event=None):
         while not self.messages.empty():
             action = self.messages.get_nowait()
             if action['kind'] in ('open', 'removed', 'returned', 'close'):
@@ -716,6 +770,7 @@ class Popup:
                 self.position_observed = action['observed']
                 self.headset_state = action['state']
                 self.last_docked = action['docked']
+                self.worn_mask &= ~self.last_docked
                 if first_state:
                     self.play_known_pose()
                 self.receive_battery(action["values"])
@@ -744,6 +799,7 @@ class Popup:
                     self.noise_state=None
                     self.noise_busy=False
                     self.noise_hint=''
+                    self.worn_mask=0
                     self.last_docked=None
                     self.last_lid_report=None
                     self.position_from_query = False
@@ -776,6 +832,7 @@ class Popup:
                 if action['connected'] and profiles.active==0xc0:
                     self.start_control()
                 if not action['connected']:
+                    self.worn_mask = 0
                     if self.position_from_query:
                         self.position_from_query = False
                         self.position_observed = None
@@ -790,21 +847,11 @@ class Popup:
             elif action["kind"] == "quit":
                 self.quit()
                 return
-        if self.position_observed is not None and time.monotonic() - self.position_observed > BATTERY_MAX_AGE:
-            if not self.headset_connected:
-                self.headset_state=None
-                self.player.cancel()
-                self.player.display('full',0)
-                self.position_observed = None
-                self.draw_native()
-        if self.stale_battery() != self.previous_readings:
-            self.refresh_battery()
-        self.check_connected_status()
-        self.root.after(20, self.poll)
 
     def quit(self):
         self.player.cancel()
         self.cancel_slide()
+        self.messages.wake = None
         self.stopping.set()
         self.close_control()
         STATUS.write_text(json.dumps({"running": False}), encoding="utf-8")
@@ -831,7 +878,9 @@ class Popup:
         self.frost.drag_region=lambda x,y: y<252 and not (x>=289 and y<50)
         self.reveal()
         record('headset_panel_ready',position=self.frost.position)
-        self.worker.start()
+        self.root.bind('<<HeadsetReport>>', self.drain_messages)
+        self.messages.wake = lambda: self.root.event_generate('<<HeadsetReport>>', when='tail')
+        self.root.after(0, self.worker.start)
         self.root.after(20, self.poll)
         self.root.mainloop()
 

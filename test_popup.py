@@ -210,6 +210,7 @@ class TriggerTests(unittest.TestCase):
         from unittest.mock import Mock
         from classic_control import read_docked
         panel = Popup.__new__(Popup)
+        panel.worn_mask = 0
         panel.position_observed = panel.headset_state = None
         panel.last_docked = 3
         panel.player = Mock()
@@ -241,6 +242,11 @@ class TriggerTests(unittest.TestCase):
             panel.root.after(850, panel.root.quit)
             panel.root.mainloop()
             self.assertEqual(panel.player.pose, (1, 1, 1))
+            self.assertEqual(panel.worn_mask, 3)
+            channel.notify((27, 0x820d, bytes([0, 8])))
+            self.assertEqual(panel.worn_mask, 2)
+            panel.apply_docked_report(4, 100)
+            self.assertEqual(panel.worn_mask, 2)
             channel.notify((27, 0x820d, bytes([0, 5])))
             self.assertEqual(panel.last_docked, 0)
         finally:
@@ -325,6 +331,23 @@ class TriggerTests(unittest.TestCase):
             popup.player.cancel()
             popup.root.destroy()
 
+    def test_lid_payload_prefers_new_packet_over_cached_scan_response(self):
+        from collections import namedtuple
+        from types import SimpleNamespace as NS
+        from popup import current_payload
+        Pair = namedtuple('Pair', 'adv scan')
+        def event(stamp, *values):
+            return NS(timestamp=stamp, advertisement=NS(manufacturer_data=[
+                NS(company_id=0x0837, data=value) for value in values]))
+        opened, closed = packet(0x13), packet(0x17)
+        adv = NS(platform_data=(None, Pair(event(2, opened), event(1, closed))),
+                 manufacturer_data={0x0837: closed})
+        self.assertEqual(current_payload(adv), opened)
+        adv.platform_data = (None, Pair(event(2, opened), event(3, closed)))
+        self.assertEqual(current_payload(adv), closed)
+        adv.platform_data = (None, Pair(event(4), event(3, closed)))
+        self.assertEqual(current_payload(adv), b'')
+
     def test_repeated_lid_event_keeps_progress_and_reversal_starts_at_current_pose(self):
         from unittest.mock import Mock
         panel = Popup()
@@ -334,6 +357,7 @@ class TriggerTests(unittest.TestCase):
                 panel.player.root = root
                 panel.player.draw = Mock()
                 panel.player.play({'kind':'open', 'docked':3})
+                self.assertGreater(panel.player.pose[0], 0)
                 tick = root.after.call_args.args[1]
                 clock.return_value = 10.10
                 tick()
@@ -355,6 +379,7 @@ class TriggerTests(unittest.TestCase):
         from unittest.mock import Mock
         panel = Popup.__new__(Popup)
         panel.player, panel.draw_native = Mock(), Mock()
+        panel.worn_mask = 0
         panel.position_observed = panel.last_lid_report = 10
         panel.last_docked, panel.headset_state = 3, 'closed'
         with patch('headset_profiles.active', 0xc0), patch('popup.record'), patch('popup.time.monotonic', return_value=20):

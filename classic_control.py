@@ -76,7 +76,7 @@ class Channel:
             self.on_mode(data[1])
         elif self.on_docked and vendor == 27 and command == 0x820d and data[:1] == bytes([0]):
             try:
-                docked = decode_docked(data[1:])
+                docked = decode_position(data[1:])
             except ValueError:
                 return
             self.on_docked(docked)
@@ -159,14 +159,18 @@ class ControlSession:
                 backoff = min(15, backoff * 2)
 
 
-def decode_docked(reply):
+def decode_position(reply):
     if len(reply) != 1 or reply[0] > 15 or (reply[0] & (reply[0] >> 2) & 3):
         raise ValueError('入盒状态无效')
-    return reply[0] & 3
+    return reply[0]
+
+
+def read_position(exchange):
+    return decode_position(exchange(27, 0x020d))
 
 
 def read_docked(exchange):
-    return decode_docked(exchange(27, 0x020d))
+    return read_position(exchange) & 3
 
 
 def read_battery(exchange):

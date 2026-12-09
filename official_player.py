@@ -230,6 +230,10 @@ class OfficialPlayer:
                 duration = max(.08, (.20 if target[0] else .16) * distance)
             else:
                 duration = max(.12, .66 * distance)
+        # At rest the endpoint is already on screen. Present the first moving
+        # video frame immediately, but keep an interrupted turn continuous.
+        first_step = (1 / 22 if video and abs(prior[0] - target[0]) == 1
+                      and prior[1:] == target[1:] == (0, 0) else 0)
         started = time.monotonic()
 
         def tick():
@@ -237,7 +241,7 @@ class OfficialPlayer:
                 return
             frame_start = time.monotonic()
             progress = min(1.0, (frame_start - started) / duration)
-            eased = progress if video else 1-(1-progress)**3
+            eased = max(first_step, progress) if video else 1-(1-progress)**3
             if video and prior[0]!=target[0] and prior[1:]!=target[1:]:
                 opening=target[0]>prior[0]
                 first=min(1.,2*progress)
