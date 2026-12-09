@@ -325,6 +325,70 @@ class TriggerTests(unittest.TestCase):
             popup.player.cancel()
             popup.root.destroy()
 
+    def test_repeated_lid_event_keeps_progress_and_reversal_starts_at_current_pose(self):
+        from unittest.mock import Mock
+        panel = Popup()
+        try:
+            with patch('headset_profiles.active', 0xc0), patch('official_player.time.monotonic', return_value=10) as clock:
+                root = Mock()
+                panel.player.root = root
+                panel.player.draw = Mock()
+                panel.player.play({'kind':'open', 'docked':3})
+                tick = root.after.call_args.args[1]
+                clock.return_value = 10.15
+                tick()
+                halfway = panel.player.pose
+                self.assertAlmostEqual(halfway[0], .5)
+                generation = panel.player.generation
+                panel.player.play({'kind':'open', 'docked':3})
+                self.assertEqual(panel.player.generation, generation)
+                panel.player.play({'kind':'close', 'docked':3})
+                self.assertEqual(panel.player.pose, halfway)
+                clock.return_value = 10.28
+                root.after.call_args.args[1]()
+                self.assertEqual(panel.player.pose, (0,0,0))
+        finally:
+            panel.player.cancel()
+            panel.root.destroy()
+
+    def test_windows_notification_wakes_connection_watcher(self):
+        import asyncio
+        from queue import Queue
+        from threading import Event
+        from unittest.mock import Mock, AsyncMock
+        from popup import watch_connection
+        address = bytes.fromhex('020000000001')
+
+        async def replay():
+            messages, stopping = Queue(), Event()
+            device = Mock(connection_status=0)
+            registered = asyncio.Event()
+            def subscribe(handler):
+                device.handler = handler
+                registered.set()
+                return 42
+            device.add_connection_status_changed.side_effect = subscribe
+            with patch('winrt.windows.devices.bluetooth.BluetoothDevice') as api, patch('popup.record'):
+                api.from_bluetooth_address_async = AsyncMock(return_value=device)
+                task = asyncio.create_task(watch_connection(messages, stopping, dict(address=None, connected=False)))
+                try:
+                    await asyncio.wait_for(registered.wait(), 1)
+                    for state in (1, 0):
+                        device.connection_status = state
+                        device.handler(device, None)
+                        async with asyncio.timeout(.5):
+                            while True:
+                                await asyncio.sleep(.005)
+                                if not messages.empty() and messages.get() == dict(kind='connection', connected=bool(state)):
+                                    break
+                finally:
+                    stopping.set()
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+            device.remove_connection_status_changed.assert_called_once_with(42)
+            device.close.assert_called_once()
+        asyncio.run(replay())
+
     def test_official_animation_finishes_and_interrupts(self):
         self.assertEqual(DISPLAY_MS, 20000)
         popup = Popup()

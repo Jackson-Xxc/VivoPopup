@@ -1,5 +1,5 @@
 ﻿#define AppName "vivo 耳机窗口"
-#define AppVersion "1.4.8"
+#define AppVersion "1.4.9"
 
 [Setup]
 AppId={{481A592C-B472-485F-AF59-7A8AF78E6A02}

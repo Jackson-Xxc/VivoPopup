@@ -178,6 +178,7 @@ class OfficialPlayer:
         self.root, self.canvas, self.on_finish = root, canvas, on_finish
         self.timer = None
         self.generation = 0
+        self.target = None
         self.pose = (0.0, 0.0, 0.0)
         self.moving_ears = set()
         self.native_only = False
@@ -202,6 +203,7 @@ class OfficialPlayer:
         self.draw()
 
     def cancel(self):
+        self.target = None
         self.generation += 1
         self.moving_ears.clear()
         if self.timer:
@@ -209,11 +211,14 @@ class OfficialPlayer:
             self.timer = None
 
     def play(self, action, callback=None):
-        self.cancel()
-        generation = self.generation
         docked = action['docked']
         target = (0.0, 0.0, 0.0) if action['kind'] == 'close' else (
             1.0, float(not (docked & 1)), float(not (docked & 2)))
+        if callback is None and (target == self.target or (self.timer is None and target == self.pose)):
+            return
+        self.cancel()
+        generation = self.generation
+        self.target = target
         prior = self.pose
         self.moving_ears = {name for name, index in (('left', 1), ('right', 2))
                             if prior[index] != target[index]}
@@ -221,13 +226,17 @@ class OfficialPlayer:
         video=profiles.active==0xc0
         if video:
             distance=max(abs(a-b) for a,b in zip(prior,target))
-            duration=max(.12,(22/30 if prior[0]!=target[0] else .66)*distance)
+            if prior[0] != target[0]:
+                duration = max(.08, (.30 if target[0] else .24) * distance)
+            else:
+                duration = max(.12, .66 * distance)
         started = time.monotonic()
 
         def tick():
             if generation != self.generation:
                 return
-            progress = min(1.0, (time.monotonic() - started) / duration)
+            frame_start = time.monotonic()
+            progress = min(1.0, (frame_start - started) / duration)
             eased = progress if video else 1-(1-progress)**3
             if video and prior[0]!=target[0] and prior[1:]!=target[1:]:
                 opening=target[0]>prior[0]
@@ -241,9 +250,10 @@ class OfficialPlayer:
                 self.moving_ears.clear()
             self.draw()
             if progress < 1:
-                self.timer = self.root.after(16, tick)
+                self.timer = self.root.after(max(1, round(16 - 1000 * (time.monotonic() - frame_start))), tick)
             else:
                 self.timer = None
+                self.target = None
                 self.on_finish(action)
                 if callback:
                     callback()

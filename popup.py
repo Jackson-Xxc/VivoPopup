@@ -187,29 +187,75 @@ async def scan(messages, stopping, selected):
 
 async def watch_connection(messages, stopping, selected):
     from winrt.windows.devices.bluetooth import BluetoothDevice
+    loop = asyncio.get_running_loop()
+    changed = asyncio.Event()
+    devices = {}
+    ordered = sorted(PAIRED, key=PAIRED.get, reverse=True)
     previous = None
-    while not stopping.is_set():
-        connected = []
-        for address in sorted(PAIRED, key=PAIRED.get, reverse=True):
-            device = None
+
+    def wake(sender, args):
+        if not stopping.is_set() and not loop.is_closed():
+            loop.call_soon_threadsafe(changed.set)
+
+    def release(address):
+        device, token = devices.pop(address)
+        try:
+            if token is not None:
+                device.remove_connection_status_changed(token)
+        finally:
+            device.close()
+
+    async def attach(address):
+        device = await asyncio.wait_for(BluetoothDevice.from_bluetooth_address_async(
+            int.from_bytes(address, 'big')), 3)
+        if device is not None:
+            devices[address] = (device, None)
+            changed.set()
             try:
-                device = await asyncio.wait_for(BluetoothDevice.from_bluetooth_address_async(
-                    int.from_bytes(address,'big')),3)
-                if device and int(device.connection_status)==1:
-                    connected.append(address)
-            except (OSError, TimeoutError):
+                token = device.add_connection_status_changed(wake)
+            except OSError:
+                return  # Periodic readback still works for this device.
+            devices[address] = (device, token)
+
+    pending = {}
+    try:
+        while not stopping.is_set():
+            changed.clear()
+            connected = []
+            for address in ordered:
+                if address in pending and pending[address].done():
+                    try:
+                        pending.pop(address).result()
+                    except (OSError, TimeoutError):
+                        pass
+                if address not in devices:
+                    if address not in pending:
+                        pending[address] = asyncio.create_task(attach(address))
+                    continue
+                try:
+                    if int(devices[address][0].connection_status) == 1:
+                        connected.append(address)
+                except OSError:
+                    release(address)
+            address = connected[0] if connected else selected['address']
+            current = (address, bool(connected))
+            selected.update(address=address, connected=bool(connected))
+            if current != previous:
+                if address is not None:
+                    messages.put({'kind': 'profile', 'address': address})
+                messages.put({'kind': 'connection', 'connected': bool(connected)})
+                record('headset_connection', connected=bool(connected), model=profiles.NAMES.get(PAIRED.get(address)))
+                previous = current
+            try:
+                await asyncio.wait_for(changed.wait(), 2)
+            except TimeoutError:
                 pass
-            finally:
-                if device: device.close()
-        address = connected[0] if connected else selected['address']
-        current = (address,bool(connected))
-        selected.update(address=address,connected=bool(connected))
-        if current != previous:
-            if address is not None: messages.put({'kind':'profile','address':address})
-            messages.put({'kind':'connection','connected':bool(connected)})
-            record('headset_connection',connected=bool(connected),model=profiles.NAMES.get(PAIRED.get(address)))
-            previous=current
-        await asyncio.sleep(2)
+    finally:
+        for task in pending.values():
+            task.cancel()
+        await asyncio.gather(*pending.values(), return_exceptions=True)
+        for address in list(devices):
+            release(address)
 
 
 async def bluetooth_workers(messages,stopping):
@@ -639,7 +685,9 @@ class Popup:
                 if self.position_observed is not None and action['observed'] < self.position_observed:
                     self.receive_battery(action["values"])
                     continue
-                first_state = (self.headset_state is None or
+                lid_changed = (action['docked'] == 3 and self.headset_state != action['state']
+                               and action['state'] in ('open', 'closed'))
+                first_state = (lid_changed or self.headset_state is None or
                                (self.position_from_query and (self.last_docked != action['docked']
                                 or self.headset_state != action['state'])))
                 self.position_from_query = False
@@ -706,8 +754,11 @@ class Popup:
                         self.position_from_query = False
                         self.position_observed = None
                         self.headset_state = None
-                        self.player.cancel()
-                        self.player.display('full',0)
+                        if self.last_docked == 3:
+                            self.close_case()
+                        else:
+                            self.player.cancel()
+                            self.player.display('full',0)
                     self.cancel_slide()
                     self.noise_state=None
                     self.noise_hint=''
