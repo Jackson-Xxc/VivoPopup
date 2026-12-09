@@ -159,6 +159,8 @@ class TriggerTests(unittest.TestCase):
         panel.headset_connected = True
         panel.noise_busy = panel.query_pending = False
         panel.control = object()
+        panel.last_docked = 0
+        panel.next_pose_check = 580
         panel.position_observed = 490
         panel.next_battery_check = panel.battery_session = 0
         panel.battery_readings = {'left': [60, 990], 'right': [63, 990]}
@@ -217,11 +219,55 @@ class TriggerTests(unittest.TestCase):
             panel.apply_docked_report(read_docked(exchange), 100)
             panel.player.play.assert_called_once_with({'kind': 'open', 'docked': 0})
             self.assertEqual(panel.headset_state, 'undocked')
-            panel.apply_docked_report(3, 105)
+            panel.apply_docked_report(3, 99)
             self.assertEqual(panel.last_docked, 0)
             for flags, expected in [(1, 1), (2, 2), (3, 3)]:
                 exchange.return_value = bytes([flags])
                 self.assertEqual(read_docked(exchange), expected)
+
+    def test_second_ear_report_interrupts_single_ear_animation(self):
+        from unittest.mock import Mock
+        from classic_control import Channel
+        panel = Popup()
+        try:
+            panel.apply_docked_report(1, 100)
+            self.assertEqual(panel.next_pose_check, 102)
+            panel.apply_docked_report(1, 101)
+            self.assertEqual(panel.next_pose_check, 102)
+            channel = Channel(Mock(), None, lambda mask: panel.apply_docked_report(mask, 101.5))
+            channel.notify((27, 0x820d, bytes([0, 12])))
+            panel.apply_docked_report(1, 101)
+            self.assertEqual(panel.last_docked, 0)
+            panel.root.after(850, panel.root.quit)
+            panel.root.mainloop()
+            self.assertEqual(panel.player.pose, (1, 1, 1))
+            channel.notify((27, 0x820d, bytes([0, 5])))
+            self.assertEqual(panel.last_docked, 0)
+        finally:
+            panel.player.cancel()
+            panel.root.destroy()
+
+    def test_single_ear_recheck_only_reads_position(self):
+        from unittest.mock import Mock
+        panel = Popup.__new__(Popup)
+        panel.address = bytes.fromhex('020000000002')
+        panel.headset_connected = True
+        panel.query_pending = panel.noise_busy = False
+        panel.last_docked = 1
+        panel.battery_session = 1
+        panel.next_battery_check = 180
+        panel.next_pose_check = 102
+        panel.battery_readings = {}
+        panel.messages = Mock()
+        channel = Mock(return_value=bytes([12]))
+        panel.control = Mock()
+        panel.control.call.side_effect = lambda operation: operation(channel)
+        with patch('popup.time.monotonic', return_value=102), patch('popup.profiles.active', 0xc0), patch('popup.threading.Thread') as thread:
+            panel.check_connected_status()
+            thread.call_args.kwargs['target']()
+        channel.assert_called_once_with(27, 0x020d)
+        self.assertEqual(panel.messages.put.call_args.args[0]['docked'], 0)
+        self.assertEqual(panel.next_pose_check, 117)
 
     def test_active_battery_ignores_missing_case_and_accepts_zero(self):
         from classic_control import read_battery

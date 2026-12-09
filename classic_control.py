@@ -21,7 +21,7 @@ _control_lock = Lock()
 
 
 @contextmanager
-def control_channel(address, on_mode=None):
+def control_channel(address, on_mode=None, on_docked=None):
     service=uuid.UUID('00000837-d102-11e1-9b23-00025b00a5a5')
     endpoint=Endpoint(socket.AF_BLUETOOTH,int.from_bytes(address,'big'),
                       (C.c_ubyte*16).from_buffer_copy(service.bytes_le),0)
@@ -37,14 +37,15 @@ def control_channel(address, on_mode=None):
             if not ready or sock.getsockopt(socket.SOL_SOCKET,socket.SO_ERROR):
                 raise ConnectionError('耳机控制服务未连接')
         sock.settimeout(4)
-        channel = Channel(sock, on_mode)
+        channel = Channel(sock, on_mode, on_docked)
         channel(10, 0x0300, version=4)
         yield channel
 
 
 class Channel:
-    def __init__(self, sock, on_mode):
+    def __init__(self, sock, on_mode, on_docked=None):
         self.sock = sock
+        self.on_docked = on_docked
         self.on_mode = on_mode
         self.buffer = bytearray()
 
@@ -73,6 +74,12 @@ class Channel:
         if (self.on_mode and vendor == 27 and command == 0x8230
                 and len(data) >= 2 and data[0] == 0 and data[1] in (0, 1, 2)):
             self.on_mode(data[1])
+        elif self.on_docked and vendor == 27 and command == 0x820d and data[:1] == bytes([0]):
+            try:
+                docked = decode_docked(data[1:])
+            except ValueError:
+                return
+            self.on_docked(docked)
 
     def __call__(self, vendor, command, payload=b'', version=3):
         self.sock.sendall(struct.pack('>BBBBHH', 255, version, 0, len(payload), vendor, command) + payload)
@@ -91,8 +98,9 @@ class Channel:
 
 class ControlSession:
     """One serial control stream for requests and unsolicited headset reports."""
-    def __init__(self, address, on_mode):
+    def __init__(self, address, on_mode, on_docked=None):
         self.address = address
+        self.on_docked = on_docked
         self.on_mode = on_mode
         self.requests = Queue()
         self.stopped = Event()
@@ -124,7 +132,7 @@ class ControlSession:
         backoff = 1
         while not self.stopped.is_set():
             try:
-                with control_channel(self.address, self.on_mode) as channel:
+                with control_channel(self.address, self.on_mode, self.on_docked) as channel:
                     self.on_mode(read_mode(channel))
                     backoff = 1
                     next_check = time.monotonic() + 15
@@ -151,11 +159,14 @@ class ControlSession:
                 backoff = min(15, backoff * 2)
 
 
-def read_docked(exchange):
-    reply = exchange(27, 0x020d)
+def decode_docked(reply):
     if len(reply) != 1 or reply[0] > 15 or (reply[0] & (reply[0] >> 2) & 3):
         raise ValueError('入盒状态无效')
     return reply[0] & 3
+
+
+def read_docked(exchange):
+    return decode_docked(exchange(27, 0x020d))
 
 
 def read_battery(exchange):
