@@ -303,12 +303,34 @@ class TriggerTests(unittest.TestCase):
                 panel.load_battery()
                 panel.update_battery.assert_called_with({'left': 69, 'right': 72, 'case': 100})
                 self.assertEqual(panel.previous_readings, {'left', 'right', 'case'})
+                panel.headset_connected = False
                 panel.receive_battery({'left': 0, 'right': None, 'case': None})
                 panel.update_battery.assert_called_with({'left': 0, 'right': 72, 'case': 100})
                 self.assertEqual(panel.previous_readings, {'right', 'case'})
                 panel.address = bytes.fromhex('020000000002')
                 panel.load_battery()
                 panel.update_battery.assert_called_with({})
+
+    def test_open_advertisement_without_classic_connection(self):
+        from unittest.mock import Mock
+        panel = Popup()
+        try:
+            panel.frost = Mock()
+            panel.frost.theme = (True, False)
+            panel.headset_connected = False
+            panel.headset_state = 'open'
+            panel.position_observed = 100
+            panel.last_docked = 3
+            with patch('frosted_window.render_content') as render:
+                panel.draw_native()
+                self.assertEqual(render.call_args.args[2], '充电盒已打开')
+                self.assertFalse(render.call_args.args[5])
+                self.assertTrue(render.call_args.kwargs['nearby'])
+                panel.position_observed = None
+                panel.draw_native()
+                self.assertEqual(render.call_args.args[2], '等待耳机信号')
+        finally:
+            panel.root.destroy()
 
     def test_battery_readings_remain_visible_during_removal(self):
         popup = Popup()

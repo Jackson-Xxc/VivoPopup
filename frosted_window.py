@@ -120,7 +120,7 @@ def panel_surface(dark, solid):
     return image
 
 
-def render_content(pose, values, subtitle, dark, solid=False, connected=True, mode=None, known=True, thumb=None, previous_readings=()):
+def render_content(pose, values, subtitle, dark, solid=False, connected=True, mode=None, known=True, thumb=None, previous_readings=(), nearby=False):
     image=panel_surface(dark,solid).copy()
     draw=ImageDraw.Draw(image)
     def box(coords):
@@ -130,7 +130,8 @@ def render_content(pose, values, subtitle, dark, solid=False, connected=True, mo
     fg='#f0f3f6' if dark else '#17212a'
     muted='#aab3bc' if dark else '#586571'
     text(22,27,profiles.name() if known else 'vivo 耳机',20,fg,True)
-    draw.ellipse(box((23,48,29,54)),fill='#7bd4b4' if connected else muted)
+    status_color = '#7bd4b4' if connected else '#91bcdf' if nearby else muted
+    draw.ellipse(box((23,48,29,54)),fill=status_color)
     text(36,51,subtitle,10,muted)
     for x in (306,312,318):
         draw.ellipse(box((x,24,x+2.6,26.6)),fill=muted)

@@ -326,6 +326,7 @@ class Popup:
         self.timer = None
         self.position_from_query = False
         self.position_observed = None
+        self.cached_readings = set()
         self.battery_readings = {}
         self.battery_saved = 0
         self.next_battery_check = self.next_pose_check = 0
@@ -391,6 +392,7 @@ class Popup:
             and type(entry[0]) is int and 0 <= entry[0] <= 100
             and type(entry[1]) in (int, float) and 0 < entry[1] <= time.time()
         }
+        self.cached_readings = set(self.battery_readings)
         self.battery_saved = 0
         self.refresh_battery()
 
@@ -403,6 +405,7 @@ class Popup:
             if value is None:
                 continue
             received = True
+            self.cached_readings.discard(name)
             changed |= self.battery_readings.get(name, [None])[0] != value
             self.battery_readings[name] = [value, now]
         if received and (changed or now - self.battery_saved >= 60):
@@ -423,7 +426,7 @@ class Popup:
     def stale_battery(self):
         now = time.time()
         return {name for name, (_, observed) in self.battery_readings.items()
-                if not self.headset_connected or now - observed > BATTERY_MAX_AGE}
+                if name in self.cached_readings or now - observed > BATTERY_MAX_AGE}
 
     def update_battery(self, values):
         for name, item in self.battery_items.items():
@@ -632,12 +635,18 @@ class Popup:
             removed = {0: '双耳已取出', 1: '右耳已取出', 2: '左耳已取出'}
             state={'closed':removed.get(self.last_docked, '充电盒已合上'),'open':'充电盒已打开','docked':'双耳已入盒',
                    'undocked':removed.get(self.last_docked, '耳机已取出')}
-            subtitle=(self.noise_hint or state.get(self.headset_state,'已连接')) if self.headset_connected else (state[self.headset_state]+' · 未连接' if self.headset_state in ('open','undocked') else '未连接')
+            nearby = self.position_observed is not None and not self.position_from_query and self.headset_state in state
+            if self.headset_connected:
+                subtitle = self.noise_hint or state.get(self.headset_state, '已连接')
+            elif nearby:
+                subtitle = state[self.headset_state]
+            else:
+                subtitle = '等待耳机信号'
             if self.headset_connected and self.worn_mask and not self.noise_hint:
                 subtitle = {1: '左耳已佩戴', 2: '右耳已佩戴', 3: '双耳已佩戴'}[self.worn_mask]
             self.frost.draw_image(render_content(self.player.pose,self.current_battery(),subtitle,
                 True,not self.frost.theme[1],self.headset_connected,self.noise_state,self.address is not None,self.thumb,
-                previous_readings=self.previous_readings))
+                previous_readings=self.previous_readings, nearby=nearby))
 
     def is_visible(self):
         return self.frost.visible if self.frost else self.root.state() == 'normal'
