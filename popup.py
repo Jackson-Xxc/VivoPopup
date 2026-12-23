@@ -37,6 +37,13 @@ REMOVAL_CONFIRM_SECONDS = 0.20
 WINDOW_HEIGHT = 306
 BATTERY_MAX_AGE = 120
 BATTERY_QUERY_INTERVAL = 90
+SIGNAL_STALE_AFTER = 30
+SIGNAL_EXPIRES_AFTER = 120
+
+
+def valid_rssi(value):
+    # Windows can use -127 as an out-of-range indication.
+    return isinstance(value, int) and -126 <= value < 0
 
 
 def parse_battery(data):
@@ -144,6 +151,7 @@ async def scan(messages, stopping, selected):
     previous_address = None
     seen = 0
     last_seen = None
+    last_rssi = None
     last_payload = None
     last_battery = None
     last_battery_sent = 0
@@ -151,7 +159,7 @@ async def scan(messages, stopping, selected):
 
     def receive(device, adv):
         nonlocal seen, last_seen, last_payload, last_battery, last_battery_sent, trigger, previous_address
-        nonlocal last_pose_report
+        nonlocal last_pose_report, last_rssi
         data = current_payload(adv)
         state = classify(data)
         if state is None:
@@ -166,6 +174,7 @@ async def scan(messages, stopping, selected):
             messages.put({'kind':'profile','address':address})
         seen += 1
         last_seen = datetime.datetime.now().astimezone().isoformat()
+        last_rssi = adv.rssi if valid_rssi(adv.rssi) else None
         battery = parse_battery(data)
         now = time.monotonic()
         pose_report=(address,state,data[8] & 3)
@@ -173,7 +182,7 @@ async def scan(messages, stopping, selected):
             last_pose_report=pose_report
             last_battery, last_battery_sent = battery, now
             messages.put({"kind": "battery", "address": address, "values": battery, "observed": now,
-                          "state": state, "docked": data[8] & 3})
+                          "state": state, "docked": data[8] & 3, "rssi": last_rssi})
         if data.hex() != last_payload:
             last_payload = data.hex()
             record("state_changed", payload=last_payload, docked=data[8] & 3, state=state)
@@ -200,7 +209,9 @@ async def scan(messages, stopping, selected):
                         STATUS.write_text(json.dumps({"running": True, "state": trigger.state,
                             "docked": trigger.docked, "target_packets": seen, "last_seen": last_seen,
                             "model": profiles.NAMES.get(PAIRED.get(selected["address"])), "display_seconds": DISPLAY_MS // 1000,
-                            "battery": last_battery}), encoding="utf-8")
+                            "battery": last_battery,
+                            "ble_rssi": last_rssi if previous_address == selected["address"] else None}),
+                            encoding="utf-8")
                         last_status = time.monotonic()
                     await asyncio.sleep(0.025)
         except Exception as exc:
@@ -313,6 +324,9 @@ class Popup:
         self.messages = PanelMessages()
         self.stopping = threading.Event()
         self.audio_label = ''
+        self.signal_rssi = None
+        self.signal_observed = None
+        self.signal_stale = False
         self.audio_monitor = AudioMonitor(self.messages, PAIRED, self.stopping)
         self.root = tk.Tk()
         self.root.withdraw()
@@ -632,6 +646,26 @@ class Popup:
             ('开机自启动',startup,'startup'),None,
             ('退出耳机窗口',self.quit,'exit')],x,y,checked=self.autostart.get)
 
+    def update_signal(self, rssi, observed):
+        if not valid_rssi(rssi) or (self.signal_observed is not None and observed < self.signal_observed):
+            return
+        self.signal_rssi = rssi
+        self.signal_observed = observed
+        self.signal_stale = False
+
+    def age_signal(self, now):
+        if self.signal_observed is None:
+            return
+        age = now - self.signal_observed
+        if age >= SIGNAL_EXPIRES_AFTER:
+            self.signal_observed = self.signal_rssi = None
+            self.signal_stale = False
+        elif age >= SIGNAL_STALE_AFTER and not self.signal_stale:
+            self.signal_stale = True
+        else:
+            return
+        self.draw_native()
+
     def draw_native(self):
         if self.frost:
             from frosted_window import render_content
@@ -649,7 +683,8 @@ class Popup:
                 subtitle = {1: '左耳已佩戴', 2: '右耳已佩戴', 3: '双耳已佩戴'}[self.worn_mask]
             self.frost.draw_image(render_content(self.player.pose,self.current_battery(),subtitle,
                 True,not self.frost.theme[1],self.headset_connected,self.noise_state,self.address is not None,self.thumb,
-                previous_readings=self.previous_readings, nearby=nearby, audio_label=self.audio_label))
+                previous_readings=self.previous_readings, nearby=nearby, audio_label=self.audio_label,
+                signal_rssi=self.signal_rssi, signal_stale=self.signal_stale))
 
     def is_visible(self):
         return self.frost.visible if self.frost else self.root.state() == 'normal'
@@ -740,6 +775,7 @@ class Popup:
         self.drain_messages()
         if self.stopping.is_set():
             return
+        self.age_signal(time.monotonic())
         if self.position_observed is not None and time.monotonic() - self.position_observed > BATTERY_MAX_AGE:
             if not self.headset_connected:
                 self.headset_state=None
@@ -767,6 +803,7 @@ class Popup:
             elif action["kind"] == "battery":
                 if action['address'] != self.address:
                     continue
+                self.update_signal(action.get('rssi'), action['observed'])
                 if self.position_observed is not None and action['observed'] < self.position_observed:
                     self.receive_battery(action["values"])
                     continue
@@ -800,6 +837,8 @@ class Popup:
                     self.cancel_slide()
                     self.close_control()
                     self.audio_label = ''
+                    self.signal_observed = self.signal_rssi = None
+                    self.signal_stale = False
                     self.audio_monitor.select(None, self.battery_session)
                     self.address=action['address']
                     self.battery_session += 1
@@ -951,7 +990,8 @@ def main():
             try:
                 for model in profiles.NAMES:
                     profiles.active=model
-                    native.draw_image(render_content((1,1,1),{},'已连接',True,not native.acrylic))
+                    native.draw_image(render_content((1,1,1),{},'已连接',True,not native.acrylic,
+                                                     signal_rssi=-54, audio_label='A2DP · AAC'))
                 app.root.update_idletasks()
             finally:
                 native.destroy()

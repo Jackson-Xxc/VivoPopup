@@ -120,7 +120,9 @@ def panel_surface(dark, solid):
     return image
 
 
-def render_content(pose, values, subtitle, dark, solid=False, connected=True, mode=None, known=True, thumb=None, previous_readings=(), nearby=False, audio_label=''):
+def render_content(pose, values, subtitle, dark, solid=False, connected=True, mode=None, known=True,
+                   thumb=None, previous_readings=(), nearby=False, audio_label='',
+                   signal_rssi=None, signal_stale=False):
     image=panel_surface(dark,solid).copy()
     draw=ImageDraw.Draw(image)
     def box(coords):
@@ -130,6 +132,24 @@ def render_content(pose, values, subtitle, dark, solid=False, connected=True, mo
     fg='#f0f3f6' if dark else '#17212a'
     muted='#aab3bc' if dark else '#586571'
     text(22,27,profiles.name() if known else 'vivo 耳机',20,fg,True)
+    if known:
+        # Four approximate signal bands. No reading is different from a weak signal.
+        levels = 0 if signal_rssi is None else 1 + sum(signal_rssi >= t for t in (-80, -70, -60))
+        signal_text = '— dBm' if signal_rssi is None else f'{signal_rssi} dBm'
+        if signal_stale and signal_rssi is not None:
+            signal_text = '上次 ' + signal_text
+        inactive = '#59636d' if dark else '#bec7ce'
+        accent = '#89d8bc' if dark else '#23785e'
+        if levels <= 1:
+            accent = '#f4bf77' if dark else '#905513'
+        if signal_stale:
+            accent = muted
+        bars_x = 284 - draw.textlength(signal_text, font=font(11))/2 - 24
+        for index in range(4):
+            x = bars_x + index*4.5
+            draw.rounded_rectangle(box((x, 30-index*2.5, x+2.5, 34)), radius=2,
+                                   fill=accent if index < levels else inactive)
+        text(284,27,signal_text,11,muted if signal_stale or not levels else fg,anchor='rm')
     status_color = '#7bd4b4' if connected else '#91bcdf' if nearby else muted
     draw.ellipse(box((23,48,29,54)),fill=status_color)
     text(36,51,subtitle,10,muted)

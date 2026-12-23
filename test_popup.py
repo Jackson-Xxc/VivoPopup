@@ -352,6 +352,35 @@ class TriggerTests(unittest.TestCase):
                 panel.load_battery()
                 panel.update_battery.assert_called_with({})
 
+    def test_signal_follows_advertisements_and_expires(self):
+        from unittest.mock import Mock
+        panel = Popup()
+        try:
+            panel.address = bytes.fromhex('020000000001')
+            panel.receive_battery = Mock()
+            panel.play_known_pose = Mock()
+            panel.draw_native = Mock()
+            event = dict(kind='battery', address=panel.address, values={}, state='open',
+                         docked=3, observed=100, rssi=-52)
+            panel.messages.put(event)
+            panel.messages.put(dict(event, address=b'other', rssi=-95, observed=102))
+            panel.drain_messages()
+            for invalid in (0, None, -127, 127):
+                panel.update_signal(invalid, 110)
+            panel.update_signal(-70, 99)
+            self.assertEqual(panel.signal_rssi, -52)
+            panel.age_signal(129)
+            self.assertFalse(panel.signal_stale)
+            panel.age_signal(130)
+            self.assertTrue(panel.signal_stale)
+            panel.update_signal(-47, 150)
+            self.assertFalse(panel.signal_stale)
+            panel.age_signal(270)
+            self.assertIsNone(panel.signal_rssi)
+        finally:
+            panel.player.cancel()
+            panel.root.destroy()
+
     def test_open_advertisement_without_classic_connection(self):
         from unittest.mock import Mock
         panel = Popup()
