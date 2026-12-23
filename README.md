@@ -18,11 +18,12 @@ VivoPopup 是适用于 Windows 的 vivo 耳机桌面面板。把耳机与电脑�
 
 ## 从源码运行
 
-在 Windows x64 安装包含 Tcl/Tk 的 Python 3.14。以下命令在项目根目录的 PowerShell 中运行。
+在 Windows x64 安装包含 Tcl/Tk 的 Python 3.14。编译音频监测模块需要 Visual Studio Build Tools 的 C++ x64 工具和 Windows SDK。以下命令在项目根目录的 PowerShell 中运行。
 
 ```powershell
 py -3.14 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\packaging\build_audio.ps1
 .\.venv\Scripts\python.exe popup.py
 ```
 

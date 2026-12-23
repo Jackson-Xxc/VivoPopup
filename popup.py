@@ -18,6 +18,7 @@ import tkinter as tk
 
 import headset_profiles as profiles
 from bleak import BleakScanner
+from audio_protocol import AudioMonitor, audio_library
 from official_player import OfficialPlayer, motion_layout
 from runtime_support import (FROZEN, MUTEX_NAME, data_directory, control_directory,
                              set_startup, startup_enabled, stop_running)
@@ -311,6 +312,8 @@ class Popup:
         self.last_lid_report = None
         self.messages = PanelMessages()
         self.stopping = threading.Event()
+        self.audio_label = ''
+        self.audio_monitor = AudioMonitor(self.messages, PAIRED, self.stopping)
         self.root = tk.Tk()
         self.root.withdraw()
         self.root.title("vivo TWS 耳机弹窗")
@@ -646,7 +649,7 @@ class Popup:
                 subtitle = {1: '左耳已佩戴', 2: '右耳已佩戴', 3: '双耳已佩戴'}[self.worn_mask]
             self.frost.draw_image(render_content(self.player.pose,self.current_battery(),subtitle,
                 True,not self.frost.theme[1],self.headset_connected,self.noise_state,self.address is not None,self.thumb,
-                previous_readings=self.previous_readings, nearby=nearby))
+                previous_readings=self.previous_readings, nearby=nearby, audio_label=self.audio_label))
 
     def is_visible(self):
         return self.frost.visible if self.frost else self.root.state() == 'normal'
@@ -796,6 +799,8 @@ class Popup:
                 if self.address != action['address']:
                     self.cancel_slide()
                     self.close_control()
+                    self.audio_label = ''
+                    self.audio_monitor.select(None, self.battery_session)
                     self.address=action['address']
                     self.battery_session += 1
                     self.next_battery_check = self.next_pose_check = 0
@@ -829,12 +834,23 @@ class Popup:
                         self.noise_state=action['mode']
                         self.noise_hint=action['hint']
                         self.draw_native()
+            elif action['kind'] == 'audio_error':
+                record('audio_monitor_error', code=action['code'])
+            elif action['kind'] == 'audio_profile':
+                if (self.headset_connected and self.address == action['address']
+                        and self.battery_session == action['session']):
+                    self.audio_label = action['label']
+                    record('audio_profile', model=profiles.name(), profile=self.audio_label)
+                    self.draw_native()
             elif action['kind']=='connection':
                 self.close_control()
                 self.battery_session += 1
                 self.next_battery_check = self.next_pose_check = 0
                 was_connected = self.headset_connected
                 self.headset_connected=action['connected']
+                self.audio_label = ''
+                self.audio_monitor.select(self.address if self.headset_connected else None,
+                                          self.battery_session)
                 if was_connected != self.headset_connected:
                     self.preview_case_connection(self.headset_connected)
                 self.draw_native()
@@ -889,9 +905,14 @@ class Popup:
         record('headset_panel_ready',position=self.frost.position)
         self.root.bind('<<HeadsetReport>>', self.drain_messages)
         self.messages.wake = lambda: self.root.event_generate('<<HeadsetReport>>', when='tail')
+        self.audio_monitor.start()
         self.root.after(0, self.worker.start)
         self.root.after(20, self.poll)
-        self.root.mainloop()
+        try:
+            self.root.mainloop()
+        finally:
+            self.stopping.set()
+            self.audio_monitor.join()
 
 
 def main():
@@ -935,7 +956,9 @@ def main():
             finally:
                 native.destroy()
             assert (ROOT/'assets'/'app-icon'/'vivopopup.png').is_file()
-            output.write_text(json.dumps({'ok': True, 'frozen': FROZEN,
+            if FROZEN:
+                audio_library()
+            output.write_text(json.dumps({'ok': True, 'frozen': FROZEN, 'audio_module': FROZEN,
                 'headset_panel_render': True, 'notification_dependencies': True,
                 'assets': len(list(ASSETS.glob('*.png'))), 'data_directory': str(DATA_ROOT),
                 'startup_enabled': startup_enabled(), 'bluetooth_backend': BleakScannerWinRT.__name__}),

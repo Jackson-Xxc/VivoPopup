@@ -3,6 +3,47 @@ from unittest.mock import patch
 from popup import PAIRED, LidTrigger, Popup, DISPLAY_MS, parse_battery
 
 
+class AudioProtocolTests(unittest.TestCase):
+    def test_active_stream_and_idle_labels(self):
+        from audio_protocol import Stream
+        stream = Stream()
+        self.assertEqual(stream.label(0), '')
+        self.assertEqual(stream.label(3), 'A2DP · 待播放')
+        stream.report(10, 1, 2, 0, 0)
+        self.assertEqual(stream.label(7), 'A2DP · 立体声')
+        stream.report(11, 2, 0, 0, 0)
+        self.assertEqual(stream.label(7), 'A2DP · AAC')
+        self.assertEqual(stream.label(15), 'HFP · 通话')
+        stream.report(12, 3, 0, 0, 0)
+        stream.report(8, 3, 2, 0, 0)
+        self.assertEqual(stream.label(7), 'A2DP · SBC')
+        stream.report(13, 3, 255, 777, 42)
+        self.assertEqual(stream.label(7), 'A2DP · 立体声')
+
+    def test_audio_events_are_scoped_to_the_current_connection(self):
+        from audio_protocol import AudioMonitor
+        import queue
+        from unittest.mock import Mock
+        address = bytes.fromhex('020000000002')
+        device = int.from_bytes(address, 'big')
+        reports, messages = queue.SimpleQueue(), queue.SimpleQueue()
+        stopping, library = Mock(), Mock()
+        library.audio_status.return_value = 7
+        monitor = AudioMonitor(messages, [address], stopping)
+        monitor.select(address, 1)
+        reports.put((device, 1, 3, 2, 0, 0))
+        stopping.is_set.side_effect = [False, False, True]
+        def reconnect(_):
+            monitor.select(None, 2)
+            monitor.select(address, 3)
+            reports.put((device, 2, 3, 0, 0, 0))
+        stopping.wait.side_effect = reconnect
+        monitor.monitor(library, reports)
+        self.assertEqual(messages.get_nowait()['label'], 'A2DP · AAC')
+        latest = messages.get_nowait()
+        self.assertEqual((latest['session'], latest['label']), (3, 'A2DP · 立体声'))
+
+
 def packet(flags):
     # Synthetic TWS 4 payload with a locally administered test address.
     value = bytearray.fromhex('08010200000000011361353500797f000000')
