@@ -4,13 +4,14 @@ The artwork and text remain sharp; Windows supplies the live blurred material.
 No desktop screenshots are taken by the application.
 """
 import ctypes as C
+import math
 from ctypes import wintypes as W
 from functools import lru_cache
 from pathlib import Path
 import sys
 import winreg
 from collections import deque
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 import headset_profiles as profiles
 from official_player import render_pose
 
@@ -36,6 +37,11 @@ class BITMAPINFOHEADER(C.Structure):
 class BLENDFUNCTION(C.Structure):
     _fields_ = [('BlendOp', W.BYTE), ('BlendFlags', W.BYTE),
                 ('SourceConstantAlpha', W.BYTE), ('AlphaFormat', W.BYTE)]
+
+
+class TRACKMOUSEEVENT(C.Structure):
+    _fields_ = [('cbSize', W.DWORD), ('dwFlags', W.DWORD),
+                ('hwndTrack', W.HWND), ('dwHoverTime', W.DWORD)]
 
 
 class MARGINS(C.Structure):
@@ -85,7 +91,7 @@ def font(size, bold=False):
 
 
 MODES = ((0,'降噪'),(2,'通透'),(1,'关闭'))
-TRACK = (19,256,325,292)
+TRACK = (16,250,328,292)
 
 
 def slider_position(x):
@@ -94,95 +100,174 @@ def slider_position(x):
     return max(0.,min(2.,(x-left)/step-.5))
 
 
+@lru_cache(maxsize=12)
+def latin(size, semibold=False):
+    face = 'seguisb.ttf' if semibold else 'segoeui.ttf'
+    return ImageFont.truetype(str(Path('C:/Windows/Fonts') / face), size*2)
+
+
+def scaled(coords):
+    return tuple(round(v*2) for v in coords)
+
+
 @lru_cache(maxsize=4)
 def panel_surface(dark, solid):
-    # A soft studio light behind the product gives black earbuds a visible edge.
-    w,h=688,612
-    image=Image.new('RGBA',(w,h))
-    draw=ImageDraw.Draw(image)
+    # Cache the full-resolution backdrop so the lid animation only composites artwork.
+    w, h = 688, 612
+    top, bottom = ((34,43,50), (15,21,27)) if dark else ((239,245,248), (219,229,234))
+    alpha = 255 if solid else 233
+    image = Image.new('RGBA', (w,h))
+    draw = ImageDraw.Draw(image)
     for row in range(h):
-        t=row/h
-        color=tuple(round(a*(1-t)+b*t) for a,b in zip((42,47,53),(22,24,28))) if dark else (240,242,244)
-        draw.line((0,row,w,row),fill=color+(255 if solid else 215,))
-    if dark:
-        from PIL import ImageFilter
-        glow=Image.new('L',(w,h))
-        ImageDraw.Draw(glow).ellipse((195,156,493,335),fill=90)
-        glow=glow.filter(ImageFilter.GaussianBlur(56))
-        light=Image.new('RGBA',(w,h),(108,127,139,220 if not solid else 255))
-        image=Image.composite(light,image,glow)
-        draw=ImageDraw.Draw(image)
-    mask=Image.new('L',(w,h))
-    ImageDraw.Draw(mask).rounded_rectangle((0,0,w-1,h-1),radius=44,fill=255)
-    from PIL import ImageChops
-    image.putalpha(ImageChops.multiply(image.getchannel('A'),mask))
-    draw.rounded_rectangle((0,0,w-1,h-1),radius=44,outline=(119,126,135,145),width=2)
+        t = min(1, row / 470)
+        rgb = tuple(round(a + (b-a)*t) for a,b in zip(top,bottom))
+        draw.line((0,row,w,row), fill=rgb+(alpha,))
+
+    # Broad, offset studio highlights give the black earbuds a contrasting silhouette.
+    for bounds, color, strength, blur in (
+            ((-36,65,278,159), (87,147,151) if dark else (255,255,255), 120, 37),
+            ((173,69,348,156), (126,154,181) if dark else (182,205,219), 114, 32)):
+        mask = Image.new('L',image.size)
+        ImageDraw.Draw(mask).ellipse(scaled(bounds),fill=strength)
+        mask = mask.filter(ImageFilter.GaussianBlur(blur*2))
+        image = Image.composite(Image.new('RGBA',image.size,color+(alpha,)),image,mask)
+
+    clip = Image.new('L', image.size)
+    ImageDraw.Draw(clip).rounded_rectangle((0,0,w-1,h-1),radius=48,fill=255)
+    image.putalpha(ImageChops.multiply(image.getchannel('A'),clip))
+    border = (160,188,199,102) if dark else (255,255,255,215)
+    ImageDraw.Draw(image).rounded_rectangle((0,0,w-1,h-1),radius=48,outline=border,width=2)
     return image
+
+
+def draw_signal(draw, rssi, stale, dark, fg, muted, accent):
+    levels = 0 if rssi is None else 1 + sum(rssi >= t for t in (-80,-70,-60))
+    label = '— dBm' if rssi is None else f'−{abs(rssi)} dBm'
+    face = latin(12, True)
+    draw.text(scaled((279,27)),label,anchor='rm',font=face,fill=muted if stale or not levels else fg)
+    x = 279 - draw.textlength(label,font=face)/2
+    if stale and levels:
+        draw.text(scaled((x-5,27)), '上次',anchor='rm',font=font(10),fill=muted)
+        x -= 25
+    inactive = '#50616a' if dark else '#b0bec6'
+    if levels == 1:
+        accent = '#f2bd78' if dark else '#905513'
+    for index in range(4):
+        left = x-24+index*4.5
+        color = (muted if stale else accent) if index < levels else inactive
+        draw.rounded_rectangle(scaled((left,29-index*2.5,left+2.5,33)),radius=2,fill=color)
+
+
+def draw_gauge(draw, x, y, label, value, previous, dark, fg, muted, accent):
+    # The open bottom of the gauge leaves room for the component name.
+    radius = 26
+    bounds = scaled((x-radius,y-radius,x+radius,y+radius))
+    rail = '#394750' if dark else '#c0cdd4'
+    start, sweep = 137, 266
+    def stroke(end, color):
+        draw.arc(bounds, start, end, fill=color, width=6)
+        for angle in (start,end):
+            theta = math.radians(angle)
+            cx = x + (radius-1.25)*math.cos(theta)
+            cy = y + (radius-1.25)*math.sin(theta)
+            draw.ellipse(scaled((cx-1.25,cy-1.25,cx+1.25,cy+1.25)),fill=color)
+    stroke(start+sweep, rail)
+    if value is not None:
+        if value <= 20:
+            accent = '#ffbf76' if dark else '#945017'
+        if value:
+            stroke(start+sweep*value/100, muted if previous else accent)
+        digits = str(value)
+        face = latin(17 if value == 100 else 19,True)
+        percent = latin(11,True)
+        width = draw.textlength(digits,font=face)/2
+        left = x - (width+draw.textlength('%',font=percent)/2+1)/2
+        ink = muted if previous else fg
+        draw.text(scaled((left,y+6)),digits,font=face,anchor='ls',fill=ink)
+        draw.text(scaled((left+width+1,y+6)),'%',font=percent,anchor='ls',fill=ink)
+    else:
+        draw.text(scaled((x,y)),'—',font=latin(16),anchor='mm',fill=muted)
+    draw.text(scaled((x,y+29)),label+(' · 上次' if previous else ''),font=font(11),anchor='mm',fill=muted)
+
+
+def mode_icon(draw, index, x, y, color):
+    if index == 0:
+        for i, height in enumerate((4,9,14,9,4)):
+            cx = x+(i-2)*3
+            draw.rounded_rectangle(scaled((cx-.65,y-height/2,cx+.65,y+height/2)),radius=2,fill=color)
+    elif index == 1:
+        draw.ellipse(scaled((x-1.5,y-1.5,x+1.5,y+1.5)),fill=color)
+        for radius in (4.5,7.5):
+            box = scaled((x-radius,y-radius,x+radius,y+radius))
+            for start in (-45,135):
+                draw.arc(box,start,start+90,fill=color,width=3)
+    else:
+        draw.arc(scaled((x-6,y-6,x+6,y+6)),-55,235,fill=color,width=3)
+        draw.rounded_rectangle(scaled((x-.75,y-7,x+.75,y)),radius=2,fill=color)
+
+
+def draw_modes(draw, connected, mode, thumb, dark, fg, muted, hover):
+    left,top,right,bottom = TRACK
+    step = (right-left)/3
+    cy = (top+bottom)/2
+    base = '#0a1016' if dark else '#cad5db'
+    edge = '#303d46' if dark else '#bbc8d0'
+    draw.rounded_rectangle(scaled(TRACK),radius=32,fill=base,outline=edge,width=2)
+    if thumb is None:
+        thumb = next((i for i,(code,_) in enumerate(MODES) if code==mode),None)
+    def segment(position, fill):
+        x = left+position*step
+        draw.rounded_rectangle(scaled((x+3,top+3,x+step-3,bottom-3)),radius=26,fill=fill)
+    if connected and isinstance(hover,int):
+        segment(hover,'#26353d' if dark else '#e2ebef')
+    if connected and thumb is not None:
+        segment(thumb,'#a4eed7' if dark else '#19705f')
+    for i,(_,label) in enumerate(MODES):
+        selected = connected and thumb is not None and abs(i-thumb)<.5
+        color = fg if connected else muted
+        if selected:
+            color = '#102f2c' if dark else '#f5fffc'
+        cx = left+(i+.5)*step
+        mode_icon(draw,i,cx-16,cy,color)
+        draw.text(scaled((cx+10,cy)),label,font=font(12,selected),anchor='mm',fill=color)
 
 
 def render_content(pose, values, subtitle, dark, solid=False, connected=True, mode=None, known=True,
                    thumb=None, previous_readings=(), nearby=False, audio_label='',
-                   signal_rssi=None, signal_stale=False):
-    image=panel_surface(dark,solid).copy()
-    draw=ImageDraw.Draw(image)
-    def box(coords):
-        return tuple(round(v*2) for v in coords)
-    def text(x,y,label,size,color,bold=False,anchor='lm'):
-        draw.text(box((x,y)),label,anchor=anchor,font=font(size,bold),fill=color)
-    fg='#f0f3f6' if dark else '#17212a'
-    muted='#aab3bc' if dark else '#586571'
-    text(22,27,profiles.name() if known else 'vivo 耳机',20,fg,True)
+                   signal_rssi=None, signal_stale=False, hover=None):
+    image = panel_surface(dark,solid).copy()
+    draw = ImageDraw.Draw(image)
+    fg = '#f3f7fa' if dark else '#152530'
+    muted = '#aebdc6' if dark else '#4d636e'
+    accent = '#90e9ca' if dark else '#197561'
+    title = profiles.name() if known else 'vivo 耳机'
+    draw.text(scaled((20,26)),title,font=latin(21,True) if known else font(19,True),anchor='lm',fill=fg)
     if known:
-        # Four approximate signal bands. No reading is different from a weak signal.
-        levels = 0 if signal_rssi is None else 1 + sum(signal_rssi >= t for t in (-80, -70, -60))
-        signal_text = '— dBm' if signal_rssi is None else f'{signal_rssi} dBm'
-        if signal_stale and signal_rssi is not None:
-            signal_text = '上次 ' + signal_text
-        inactive = '#59636d' if dark else '#bec7ce'
-        accent = '#89d8bc' if dark else '#23785e'
-        if levels <= 1:
-            accent = '#f4bf77' if dark else '#905513'
-        if signal_stale:
-            accent = muted
-        bars_x = 284 - draw.textlength(signal_text, font=font(11))/2 - 24
-        for index in range(4):
-            x = bars_x + index*4.5
-            draw.rounded_rectangle(box((x, 30-index*2.5, x+2.5, 34)), radius=2,
-                                   fill=accent if index < levels else inactive)
-        text(284,27,signal_text,11,muted if signal_stale or not levels else fg,anchor='rm')
-    status_color = '#7bd4b4' if connected else '#91bcdf' if nearby else muted
-    draw.ellipse(box((23,48,29,54)),fill=status_color)
-    text(36,51,subtitle,10,muted)
+        draw_signal(draw,signal_rssi,signal_stale,dark,fg,muted,accent)
+    menu_fill = '#303d46' if dark else '#e1eaef'
+    if hover == 'menu':
+        menu_fill = '#42535e' if dark else '#d3e1e7'
+    draw.ellipse(scaled((294,13,322,41)),fill=menu_fill)
+    for x in (302.5,308,313.5):
+        draw.ellipse(scaled((x-1,26,x+1,28)),fill=fg)
+    dot = accent if connected else '#8bbde5' if nearby else muted
+    draw.ellipse(scaled((21,46,27,52)),fill=dot)
+    draw.text(scaled((33,49)),subtitle,anchor='lm',font=font(11),fill=muted)
     if connected and audio_label:
-        text(320,51,audio_label,11,muted,anchor='rm')
-    for x in (306,312,318):
-        draw.ellipse(box((x,24,x+2.6,26.6)),fill=muted)
-    artwork=render_pose(pose,transparent=True)
-    product=artwork.resize((526,270),Image.Resampling.LANCZOS)
-    image.alpha_composite(product,(81,101))
+        x = 33 + draw.textlength(subtitle,font=font(11))/2 + 10
+        draw.line(scaled((x,44,x,54)),fill='#60717a' if dark else '#9aaeb8',width=2)
+        face = latin(12,True) if audio_label.replace('·','').isascii() else font(11)
+        draw.text(scaled((x+10,49)),audio_label,font=face,anchor='lm',fill=muted)
+
+    has_modes = profiles.active == 0xc0 and known
+    artwork = render_pose(pose,transparent=True)
+    product = artwork.resize((568,292),Image.Resampling.LANCZOS)
+    image.alpha_composite(product,(60,83 if has_modes else 105))
     for index,(name,label) in enumerate((('left','左耳'),('right','右耳'),('case','充电盒'))):
-        x=70+102*index
-        text(x,188,label + (' · 上次' if name in previous_readings else ''),11,muted,anchor='mm')
-        value=values.get(name)
-        text(x,213,f'{value}%' if value is not None else '—',19,fg,True,'mm')
-        draw.rounded_rectangle(box((x-28,232,x+28,235)),radius=3,fill='#50585f')
-        if value:
-            draw.rounded_rectangle(box((x-28,232,x-28+56*value/100,235)),radius=3,
-                                   fill='#f4bf77' if value<=20 else '#89d8bc')
-    if profiles.active==0xc0 and known:
-        left,top,right,bottom=TRACK
-        step=(right-left)/3
-        draw.rounded_rectangle(box(TRACK),radius=36,fill='#16191e',outline='#393f46',width=2)
-        if thumb is None:
-            thumb=next((i for i,(code,_) in enumerate(MODES) if code==mode),None)
-        if connected and thumb is not None:
-            x=left+thumb*step
-            draw.rounded_rectangle(box((x+3,top+3,x+step-3,bottom-3)),radius=30,
-                                   fill='#d8e3ea',outline='#edf2f5',width=2)
-        for i,(_,label) in enumerate(MODES):
-            selected=connected and thumb is not None and abs(i-thumb)<.5
-            text(left+(i+.5)*step,(top+bottom)/2,label,12,
-                 '#18232d' if selected else (muted if connected else '#747b83'),selected,'mm')
+        draw_gauge(draw,70+index*102,201 if has_modes else 239,label,values.get(name),
+                   name in previous_readings,dark,fg,muted,accent)
+    if has_modes:
+        draw_modes(draw,connected,mode,thumb,dark,fg,muted,hover)
     return image.resize((344,306),Image.Resampling.LANCZOS)
 
 
@@ -193,6 +278,7 @@ class FrostedWindow:
         self.force_dark = force_dark
         self.alpha_panel = alpha_panel
         self.on_click = self.on_drag = self.on_hover = self.on_drop = None
+        self.tracking_leave = False
         self.events = deque()
         self.slide_region = None
         self.on_slide = None
@@ -248,6 +334,10 @@ class FrostedWindow:
                 user32.SetCapture.argtypes = [W.HWND]
                 user32.SetCapture(hwnd)
             return 0
+        if msg == 0x2A3 and self.on_hover:  # WM_MOUSELEAVE
+            self.tracking_leave = False
+            self.events.append(('hover',-1,-1))
+            return 0
         if msg == 0x200 and self.on_click:  # WM_MOUSEMOVE
             if self.sliding and wp & 1:
                 if self.events and self.events[-1][:2]==('slide','move'):
@@ -259,6 +349,9 @@ class FrostedWindow:
                 sx,sy,wx,wy = self.drag_start
                 self.move(wx+point.x-sx, wy+point.y-sy)
             elif self.on_hover:
+                if not self.tracking_leave:
+                    track = TRACKMOUSEEVENT(C.sizeof(TRACKMOUSEEVENT), 2, hwnd, 0)
+                    self.tracking_leave = bool(user32.TrackMouseEvent(C.byref(track)))
                 # Never enter Tk from a native WNDPROC: Tk may have released
                 # its interpreter lock while dispatching this Windows message.
                 if self.events and self.events[-1][0]=='hover': self.events.pop()

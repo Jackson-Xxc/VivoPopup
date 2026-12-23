@@ -314,6 +314,7 @@ class Popup:
         self.noise_busy = False
         self.noise_hint = ""
         self.thumb = None
+        self.panel_hover = None
         self.slide_origin = None
         self.slide_timer = None
         self.headset_state = None
@@ -588,6 +589,17 @@ class Popup:
             px,py=self.frost.position
             self.context_menu(px+self.frost.width-228,py+42)
 
+    def hover_panel(self, x, y):
+        from frosted_window import slider_position
+        target = None
+        if x >= 289 and 0 <= y < 50:
+            target = 'menu'
+        elif self.headset_connected and self.frost.slide_region(x, y):
+            target = int(slider_position(x) + .5)
+        if target != self.panel_hover:
+            self.panel_hover = target
+            self.draw_native()
+
     def cancel_slide(self):
         if self.slide_timer is not None:
             self.root.after_cancel(self.slide_timer)
@@ -684,7 +696,7 @@ class Popup:
             self.frost.draw_image(render_content(self.player.pose,self.current_battery(),subtitle,
                 True,not self.frost.theme[1],self.headset_connected,self.noise_state,self.address is not None,self.thumb,
                 previous_readings=self.previous_readings, nearby=nearby, audio_label=self.audio_label,
-                signal_rssi=self.signal_rssi, signal_stale=self.signal_stale))
+                signal_rssi=self.signal_rssi, signal_stale=self.signal_stale, hover=self.panel_hover))
 
     def is_visible(self):
         return self.frost.visible if self.frost else self.root.state() == 'normal'
@@ -939,7 +951,8 @@ class Popup:
         self.frost.slide_region=lambda x,y: profiles.active==0xc0 and TRACK[0]<=x<=TRACK[2] and TRACK[1]<=y<=TRACK[3]
         self.frost.on_click=self.panel_click
         self.frost.on_drag=self.moved
-        self.frost.drag_region=lambda x,y: y<252 and not (x>=289 and y<50)
+        self.frost.on_hover=self.hover_panel
+        self.frost.drag_region=lambda x,y: y<TRACK[1] and not (x>=289 and y<50)
         self.reveal()
         record('headset_panel_ready',position=self.frost.position)
         self.root.bind('<<HeadsetReport>>', self.drain_messages)
